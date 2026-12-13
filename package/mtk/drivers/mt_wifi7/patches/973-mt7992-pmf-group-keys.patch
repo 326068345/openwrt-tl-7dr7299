@@ -1,0 +1,81 @@
+--- a/mt_wifi/common/security/cmm_sec.c
++++ b/mt_wifi/common/security/cmm_sec.c
+@@ -1588,12 +1588,60 @@
+ 	IN struct _ASIC_SEC_INFO *pInfo,
+ 	OUT P_CMD_WTBL_SECURITY_KEY_V2_T rWtblSecurityKey)
+ {
++	UINT8 *buf = rWtblSecurityKey->aucBuffer;
++
+ 	rWtblSecurityKey->ucEntryCount = 0;
+ 	if (IS_REMOVEKEY_OPERATION(pInfo)) {
+ 		rWtblSecurityKey->ucAddRemove = CMD_SEC_KEY_REMOVE_KEY_OP;
+-	} else if (pInfo->bigtk_key_len) { /* Add BIGTK */
++		return NDIS_STATUS_SUCCESS;
++	}
++
++#if defined(MT7992) && defined(CONFIG_AP_SUPPORT) && !defined(RT_CFG80211_SUPPORT)
++	/*
++	 * The native AP supplies GTK and IGTK together, also on rekey.
++	 * The V2 length calculation already reserves one slot per cipher.
++	 * Emit both before the optional BIGTK instead of dropping the GTK.
++	 */
++	if (pInfo->Operation == SEC_ASIC_ADD_GROUP_KEY &&
++	    pInfo->Direction == SEC_ASIC_KEY_TX &&
++	    pInfo->Cipher == ((1U << SEC_CIPHER_CCMP128) |
++			      (1U << SEC_CIPHER_BIP_CMAC128))) {
++		UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *keys = (void *)buf;
++		UINT32 count = pInfo->bigtk_key_len ? 3 : 2;
++		UINT32 i;
++
++		if (pInfo->Key.KeyLen != LEN_CCMP128_TK ||
++		    pInfo->IGTKKeyLen != LEN_BIP128_IGTK ||
++		    (pInfo->bigtk_key_len && pInfo->bigtk_key_len != LEN_BIP128_IGTK) ||
++		    le2cpu16(rWtblSecurityKey->u2Length) !=
++			    sizeof(*rWtblSecurityKey) + count * sizeof(*keys))
++			return NDIS_STATUS_FAILURE;
++
++		os_zero_mem(buf, count * sizeof(*keys));
++		for (i = 0; i < 2; i++) {
++			keys[i].u2WlanIndex = cpu2le16(pInfo->Wcid);
++			keys[i].ucSubLength = sizeof(*keys);
++		}
++		keys[0].ucCipherId = SEC_CIPHER_ID_CCMP128;
++		keys[0].ucKeyIdx = pInfo->KeyIdx;
++		keys[0].ucKeyLength = LEN_CCMP128_TK;
++		os_move_mem(keys[0].aucKeyMaterial, pInfo->Key.Key, LEN_CCMP128_TK);
++		keys[1].ucCipherId = SEC_CIPHER_ID_BIP_CMAC_128;
++		keys[1].ucKeyIdx = pInfo->igtk_key_idx;
++		keys[1].ucKeyLength = LEN_BIP128_IGTK;
++		os_move_mem(keys[1].aucKeyMaterial, pInfo->IGTK, LEN_BIP128_IGTK);
++
++		rWtblSecurityKey->ucAddRemove = CMD_SEC_KEY_ADD_KEY_OP;
++		rWtblSecurityKey->u2RekeyWlanIdx2 = cpu2le16(pInfo->Wcid2);
++		rWtblSecurityKey->ucEntryCount = 2;
++		if (!pInfo->bigtk_key_len)
++			return NDIS_STATUS_SUCCESS;
++		buf += 2 * sizeof(*keys);
++	}
++#endif
++
++	if (pInfo->bigtk_key_len) { /* Add BIGTK */
+ 		struct _RTMP_CHIP_CAP *chip_cap = hc_get_chip_cap(hdev_ctrl);
+-		UINT8 *buf = rWtblSecurityKey->aucBuffer;
+ 		UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *wtbl_bip = (UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *)buf;
+ 
+ 		rWtblSecurityKey->ucAddRemove = CMD_SEC_KEY_ADD_KEY_OP;
+@@ -1638,7 +1686,6 @@
+ 			|| IS_CIPHER_BIP_CMAC256(pInfo->Cipher)
+ 			|| IS_CIPHER_BIP_GMAC128(pInfo->Cipher)
+ 			|| IS_CIPHER_BIP_GMAC256(pInfo->Cipher)) { /* Add IGTK */
+-		UINT8 *buf = rWtblSecurityKey->aucBuffer;
+ 		UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *wtbl_bip = (UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *)buf;
+ 
+ #ifdef SOFT_BIP_GMAC
+@@ -1676,7 +1723,6 @@
+ 			wtbl_bip->u2WlanIndex, rWtblSecurityKey->u2RekeyWlanIdx2, wtbl_bip->ucCipherId, wtbl_bip->ucKeyIdx);
+ 	} else { /* Add PTK or GTK */
+ 		SEC_KEY_INFO *pSecKey = &pInfo->Key;
+-		UINT8 *buf = rWtblSecurityKey->aucBuffer;
+ 		UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *wtbl_cipher = (UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *)buf;
+ 
+ 		rWtblSecurityKey->ucAddRemove = CMD_SEC_KEY_ADD_KEY_OP;

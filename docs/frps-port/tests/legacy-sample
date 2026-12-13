@@ -1,0 +1,22 @@
+uci -q delete frps
+echo "delete status=$?"
+uci show frps | grep '=init$'
+uci set frps.init=init
+uci set frps.init.stdout=1; uci set frps.init.stderr=1
+uci set frps.init.user=root;uci set frps.init.group=root
+uci set frps.init.respawn=1
+uci set frps.common=conf
+uci set frps.common.bind_addr=0.0.0.0
+uci set frps.common.bind_port=17000
+uci set frps.common.kcp_bind_port=17000
+uci set frps.common.authentication_method=token
+uci set frps.common.token=lab-fixture
+uci set frps.common.dashboard_addr=192.0.2.1
+uci set frps.common.dashboard_port=17500
+uci set frps.common.dashboard_user=admin
+uci set frps.common.dashboard_pwd=only-example
+uci set frps.common.log_file=console
+uci set frps.common.log_level=info
+uci set frps.common.log_max_days=3
+uci commit frps
+uci show frps |grep -E '(=init$|\.enabled=|\.user=)'

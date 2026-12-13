@@ -1,0 +1,12 @@
+#!/bin/bash
+set -euo pipefail
+dir=$1
+shift
+cd "$dir"
+test "$(ls /sys/class/net |wc -l)" -ge 1
+ip link set lo up
+test "$(ip -o link show|wc -l)" -eq 1
+test "$$" -eq 1
+mount -t proc proc base/proc -o ro,nosuid,noexec,nodev
+for f in null urandom random zero;do mount --bind /dev/"$f" base/dev/"$f";done
+exec python3 -Bu "$@"

@@ -1,0 +1,33 @@
+#!/bin/bash
+set -euo pipefail
+d=$(mktemp -d "$q/fresh.XXXXXXXX")
+umask 022
+mkdir -p "$d"/{etc/{rc.d,config},usr/lib/opkg/info,tmp,lib/functions}
+mkdir -p "$d/var/lock"
+cp "$q/lab/base/usr/lib/opkg/info/"*.list "$d/usr/lib/opkg/info/"
+cp "$q/lab/base/etc/"{passwd,group,shadow,rc.common} "$d/etc/"
+cp "$q/lab/base/lib/functions.sh" "$d/lib/"
+cp "$q/lab/base/lib/functions/"{service,procd}.sh "$d/lib/functions/"
+mkdir -p "$d/usr/share/libubox"
+cp "$q/lab/base/usr/share/libubox/jshn.sh" "$d/usr/share/libubox/"
+awk -v RS='' -v ORS='\n\n' '!/^Package: (frps|luci-app-frps|luci-i18n-frps-zh-cn)\n/' "$q/lab/base/usr/lib/opkg/status" >"$d/usr/lib/opkg/status"
+printf 'dest root /\narch all 1\narch aarch64_cortex-a53 10\n' >"$d/opkg.conf"
+IPKG_NO_SCRIPT=1 "$q/tools/opkg" -f "$d/opkg.conf" -o "$d" --force-postinstall install "$dir"/packages/*.ipk
+cd "$d"
+export IPKG_INSTROOT="$PWD"
+bash usr/lib/opkg/info/frps.postinst
+bash usr/lib/opkg/info/frps.postinst
+test "$(grep -c '^frps:' etc/passwd)" -eq 1
+test "$(grep -c '^frps:' etc/group)" -eq 1
+test -L etc/rc.d/S99frps
+bash etc/rc.common "$PWD/etc/init.d/frps" disable
+test ! -L etc/rc.d/S99frps
+grep -q "enabled '0'" etc/config/frps
+test "$(stat -c %a etc/config/frps)" = 600
+grep -q '^frps:[^:]*:[1-9]' etc/passwd
+grep -q '^frps:[^:]*:[1-9]' etc/group
+cmp usr/bin/frps "$q/home/frps"
+test -s usr/lib/lua/luci/i18n/frps.zh-cn.lmo
+test -e etc/hotplug.d/iface/95-frps
+test -s etc/uci-defaults/frps
+echo 'PASS fresh offline install, repeated postinst, one nonroot account/group, system and UCI default off'

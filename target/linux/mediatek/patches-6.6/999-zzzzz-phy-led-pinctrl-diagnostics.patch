@@ -1,0 +1,60 @@
+--- a/drivers/net/phy/mediatek/mtk-ge-soc.c
++++ b/drivers/net/phy/mediatek/mtk-ge-soc.c
+@@ -4,6 +4,7 @@
+ #include <linux/mfd/syscon.h>
+ #include <linux/module.h>
+ #include <linux/nvmem-consumer.h>
++#include <linux/of.h>
+ #include <linux/pinctrl/consumer.h>
+ #include <linux/phy.h>
+ #include <linux/regmap.h>
+@@ -1354,11 +1355,19 @@
+ 			       mt7988_phy_led_get_polarity(phydev, index) ?
+ 				MTK_PHY_LED_ON_POLARITY : 0);
+ 
++	/* The board describes this state only for ports with wired LED pins. */
++	if (of_property_match_string(phydev->mdio.dev.of_node, "pinctrl-names",
++				     "gbe-led") < 0)
++		return 0;
++
+ 	/* Only now setup pinctrl to avoid bogus blinking */
+ 	pinctrl = devm_pinctrl_get_select(&phydev->mdio.dev, "gbe-led");
+-	if (IS_ERR(pinctrl))
+-		dev_err(&phydev->mdio.bus->dev,
+-			"Failed to setup PHY LED pinctrl\n");
++	if (IS_ERR(pinctrl)) {
++		if (PTR_ERR(pinctrl) == -EPROBE_DEFER)
++			return dev_err_probe(&phydev->mdio.dev, -EPROBE_DEFER,
++					     "waiting for gbe-led pinctrl\n");
++		dev_warn(&phydev->mdio.dev, "cannot select gbe-led: %pe\n", pinctrl);
++	}
+ 
+ 	return 0;
+ }
+--- a/drivers/net/phy/mediatek/mtk-2p5ge.c
++++ b/drivers/net/phy/mediatek/mtk-2p5ge.c
+@@ -3,6 +3,7 @@
+ #include <linux/firmware.h>
+ #include <linux/interrupt.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/pinctrl/consumer.h>
+ #include <linux/phy.h>
+ #include <linux/phy/phy.h>
+@@ -984,9 +985,13 @@
+ 	phy_set_bits_mmd(phydev, MDIO_MMD_VEND2, MTK_PHY_LED1_ON_CTRL,
+ 			 MTK_PHY_LED_ON_FDX | MTK_PHY_LED_ON_HDX);
+ 
+-	pinctrl = devm_pinctrl_get_select(&phydev->mdio.dev, "i2p5gbe-led");
+-	if (IS_ERR(pinctrl))
+-		dev_err(&phydev->mdio.dev, "Fail to set LED pins!\n");
++	if (of_property_match_string(phydev->mdio.dev.of_node, "pinctrl-names",
++				     "i2p5gbe-led") >= 0) {
++		pinctrl = devm_pinctrl_get_select(&phydev->mdio.dev, "i2p5gbe-led");
++		if (IS_ERR(pinctrl))
++			dev_warn(&phydev->mdio.dev, "cannot select i2p5gbe-led: %pe\n",
++				 pinctrl);
++	}
+ 
+ 	if (of_property_read_bool(phydev->mdio.dev.of_node, "half-en"))
+ 		priv->half = 1;

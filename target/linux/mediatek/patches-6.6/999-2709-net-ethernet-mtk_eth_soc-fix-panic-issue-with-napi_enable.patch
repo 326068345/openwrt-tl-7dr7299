@@ -1,0 +1,35 @@
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -4596,6 +4596,12 @@
+ 	rtnl_unlock();
+ }
+ 
++static void mtk_napi_del(struct mtk_eth *eth)
++{
++	netif_napi_del(&eth->tx_napi);
++	netif_napi_del(&eth->rx_napi);
++}
++
+ static int mtk_free_dev(struct mtk_eth *eth)
+ {
+ 	int i;
+@@ -5760,8 +5766,7 @@
+ 	 */
+ 	cancel_work_sync(&eth->pending_work);
+ 	if (eth->dummy_dev) {
+-		netif_napi_del(&eth->tx_napi);
+-		netif_napi_del(&eth->rx_napi);
++		mtk_napi_del(eth);
+ 		free_netdev(eth->dummy_dev);
+ 	}
+ 	mtk_ppe_deinit(eth);
+@@ -5802,8 +5807,7 @@
+ 	mtk_wed_exit();
+ 	mtk_hw_deinit(eth);
+ 
+-	netif_napi_del(&eth->tx_napi);
+-	netif_napi_del(&eth->rx_napi);
++	mtk_napi_del(eth);
+ 	mtk_cleanup(eth);
+ 	free_netdev(eth->dummy_dev);
+ 	mtk_mdio_cleanup(eth);

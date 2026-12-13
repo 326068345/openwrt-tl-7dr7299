@@ -1,0 +1,7 @@
+set -euo pipefail
+python3 port/build.py "$q/tree" "$q/home/frps" "$q/tools/staging_dir/hostpkg/bin/po2lmo" packages
+d=$(mktemp -d "$q/check.XXXXXX")
+bash tests/install "$d" 2>&1 |tee logs/offline.log
+echo "$d" > "$q/latest"
+"$q/home/node/bin/node" tests/luci.cjs 2>&1|tee logs/luci.log
+bash tests/suite "$1"

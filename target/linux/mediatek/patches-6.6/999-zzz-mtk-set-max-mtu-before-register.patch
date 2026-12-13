@@ -1,0 +1,29 @@
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -4341,12 +4341,6 @@
+ 	phylink_start(mac->phylink);
+ 	netif_tx_start_all_queues(dev);
+ 
+-	if (MTK_HAS_CAPS(eth->soc->caps, MTK_NETSYS_RX_9K) &&
+-	    mtk_interface_mode_is_xgmii(mac->interface))
+-		eth->netdev[mac->id]->max_mtu = MTK_MAX_RX_LENGTH_9K - MTK_RX_ETH_HLEN;
+-	else
+-		eth->netdev[mac->id]->max_mtu = MTK_MAX_RX_LENGTH_2K - MTK_RX_ETH_HLEN;
+-
+ 	if (mtk_is_netsys_v2_or_greater(eth))
+ 		return 0;
+ 
+@@ -6382,6 +6376,13 @@
+ 		dev_err(eth->dev, "incorrect phy-mode\n");
+ 		goto free_netdev;
+ 	}
++
++	/* DSA validates the conduit MTU before the first open. */
++	if (MTK_HAS_CAPS(eth->soc->caps, MTK_NETSYS_RX_9K) &&
++	    mtk_interface_mode_is_xgmii(phy_mode))
++		eth->netdev[id]->max_mtu = MTK_MAX_RX_LENGTH_9K - MTK_RX_ETH_HLEN;
++	else
++		eth->netdev[id]->max_mtu = MTK_MAX_RX_LENGTH_2K - MTK_RX_ETH_HLEN;
+ 
+ 	/* mac config is not set */
+ 	mac->interface = PHY_INTERFACE_MODE_NA;

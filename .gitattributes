@@ -1,0 +1,3 @@
+# Preserve vendor source bytes, archive digests and patch context on checkout.
+* -text
+*.patch -whitespace

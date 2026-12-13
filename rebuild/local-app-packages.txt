@@ -1,0 +1,15 @@
+kmod-crypto-authenc
+kmod-crypto-cbc
+kmod-crypto-deflate
+kmod-crypto-des
+kmod-crypto-echainiv
+kmod-crypto-geniv
+kmod-crypto-md5
+kmod-dummy
+kmod-ipsec
+kmod-ipsec4
+kmod-ipsec6
+kmod-iptunnel4
+kmod-iptunnel6
+kmod-tun
+openssl-util

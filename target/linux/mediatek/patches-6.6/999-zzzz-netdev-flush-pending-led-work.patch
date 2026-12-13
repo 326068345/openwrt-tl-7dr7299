@@ -1,0 +1,15 @@
+Subject: leds: trigger: netdev: flush pending sw work before calling hw_control_set()
+From: Paul Louvel (Schneider Electric) <paul.louvel@bootlin.com>
+Link: https://lists.openwall.net/netdev/2026/12/10/703
+
+--- a/drivers/leds/trigger/ledtrig-netdev.c
++++ b/drivers/leds/trigger/ledtrig-netdev.c
+@@ -68,6 +68,8 @@
+ 
+ 	/* Already validated, hw control is possible with the requested mode */
+ 	if (trigger_data->hw_control) {
++		led_stop_software_blink(led_cdev);
++		flush_work(&led_cdev->set_brightness_work);
+ 		led_cdev->hw_control_set(led_cdev, trigger_data->mode);
+ 
+ 		return;

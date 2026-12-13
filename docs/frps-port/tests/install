@@ -1,0 +1,38 @@
+set -euo pipefail
+d=$1
+[[ "$d" = "$q"/check.* && ! -e "$d/base" && "$d" != *..* ]]
+umask 022
+cp -a "$q/lab/base" "$d/base"
+cd "$d"
+cp "$dir/tests/legacy.config" base/etc/config/frps
+chmod 600 base/etc/config/frps
+mkdir -p base/tmp/{run/ubus,lock,.uci,state} base/etc/hotplug.d/iface base/etc/uci-defaults base/usr/sbin base/dev base/proc base/sys base/etc/frp/frps.d
+touch base/dev/{null,urandom,random,zero}
+"$q/tools/unsquashfs4" -cat "$q/clean.sq" etc/config/luci >base/etc/config/luci
+"$q/tools/unsquashfs4" -cat "$q/clean.sq" etc/frp/frps.d/frps_full.ini >base/etc/frp/frps.d/frps_full.ini
+printf 'dest root /\narch all 1\narch aarch64_cortex-a53 10\n' >opkg.conf
+IPKG_NO_SCRIPT=1 "$q/tools/opkg" -f "$d/opkg.conf" -o "$d/base" --force-postinstall install "$dir"/packages/*.ipk
+cd base
+export IPKG_INSTROOT="$PWD"
+bash usr/lib/opkg/info/frps.postinst
+bash etc/rc.common "$PWD/etc/init.d/frps" disable
+unset IPKG_INSTROOT
+grep -E '^frps:' etc/passwd etc/group
+grep -A1 '^Package: .*frps' usr/lib/opkg/status
+cmp etc/config/frps "$dir/port/files/frps.config"
+cmp usr/bin/frps "$q/home/frps"
+cmp www/luci-static/resources/view/frps.js "$dir/port/files/frps.js"
+cp "$dir/FRPS-init.sh" ./sample
+cp "$dir/tests/legacy-sample" ./legacy-sample
+cp "$dir/tests/legacy.config" ./legacy
+cp "$q/home/frpc" usr/bin/frpc
+cp "$q/tools/qemu" qemu
+chown root:root qemu usr/bin/frpc
+chmod 755 qemu usr/bin/frpc
+mkdir -p arm/{bin,sbin,usr/{bin,libexec}}
+for f in bin/busybox bin/ubus sbin/ubusd sbin/uci sbin/validate_data sbin/procd usr/bin/frps usr/bin/frpc usr/bin/jshn usr/bin/jsonfilter usr/libexec/ip-full;do
+ mv "$f" "arm/$f"
+ cp "$q/runner" "$f"
+ chmod 755 "$f"
+done
+chmod 755 . arm arm/{bin,sbin,usr,usr/bin,usr/libexec}

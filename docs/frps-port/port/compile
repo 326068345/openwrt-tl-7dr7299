@@ -1,0 +1,20 @@
+#!/bin/bash
+# Use a clean, unprivileged Linux build directory containing the pinned Go, Node and npm toolchains.
+set -euo pipefail
+umask 022
+dir=$(cd "$(dirname "$0")/.." && pwd)
+work=$(mktemp -d)
+cd "$work"
+echo "9fcf620b4c56e2e6d5249ac771aa663cd41008c0de0dc63dbc24a3f891a48de1  $dir/originals/frp-0.72.1.tar.gz" | sha256sum -c -
+tar -xzf "$dir/originals/frp-0.72.1.tar.gz"
+cd frp-0.72.1
+patch --batch --fuzz=0 -p1 < "$dir/port/frps-zh.patch"
+export GOTOOLCHAIN=go1.26.4 GOMAXPROCS=5 CGO_ENABLED=0 GOOS=linux GOARCH=arm64
+go mod verify
+(cd web && npm ci --ignore-scripts --no-fund --no-audit && cd frps && npm run build)
+for part in frps frpc;do
+ flags=()
+ if [[ "$part" = frpc ]];then flags=(-tags noweb);fi
+ go build "${flags[@]}" -buildvcs=false -trimpath -mod=readonly -ldflags="-s -w -buildid= -X github.com/fatedier/frp/pkg/util/version.version=0.72.1" -o "$work/$part" "./cmd/$part"
+done
+echo "$work"

@@ -1,0 +1,5 @@
+set -euo pipefail
+root=$(cat "$q/latest")
+d=$(mktemp -d "$q/test.XXXXXX")
+cp -a "$root/base" "$d/base"
+timeout 90 unshare -mpfn --mount-proc bash tests/start-lab "$d" "$PWD/tests/check.py" "$1"

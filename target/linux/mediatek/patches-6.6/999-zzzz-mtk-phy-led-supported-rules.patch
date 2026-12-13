@@ -1,0 +1,18 @@
+--- a/drivers/net/phy/mediatek/mtk-phy-lib.c
++++ b/drivers/net/phy/mediatek/mtk-phy-lib.c
+@@ -122,8 +122,13 @@
+ 				unsigned long rules,
+ 				unsigned long supported_triggers)
+ {
+-	/* Disable hardware LED offload - use software control instead */
+-	return -EOPNOTSUPP;
++	if (index > 1)
++		return -EINVAL;
++
++	if (rules & ~supported_triggers)
++		return -EOPNOTSUPP;
++
++	return 0;
+ }
+ EXPORT_SYMBOL_GPL(mtk_phy_led_hw_is_supported);
+ 

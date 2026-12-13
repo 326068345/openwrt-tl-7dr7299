@@ -1,0 +1,753 @@
+--- a/web/frps/index.html
++++ b/web/frps/index.html
+@@ -1,8 +1,8 @@
+ <!DOCTYPE html>
+-<html lang="en" class="dark">
++<html lang="zh-CN" class="dark">
+ 
+ <head>
+     <meta charset="utf-8">
+-    <title>frp server</title>
++    <title>frp 服务端</title>
+ </head>
+ 
+--- a/web/frps/src/App.vue
++++ b/web/frps/src/App.vue
+@@ -1,3 +1,4 @@
+ <template>
++  <el-config-provider :locale="zhCn">
+   <div id="app">
+     <header class="header">
+@@ -8,5 +9,5 @@
+             class="hamburger-btn"
+             @click="toggleSidebar"
+-            aria-label="Toggle menu"
++            aria-label="切换菜单"
+           >
+             <span class="hamburger-icon">&#9776;</span>
+@@ -17,5 +18,5 @@
+           <span class="divider">/</span>
+           <span class="brand-name">frp</span>
+-          <span class="badge server-badge">Server</span>
++          <span class="badge server-badge">服务端</span>
+         </div>
+ 
+@@ -59,5 +60,5 @@
+             @click="closeSidebar"
+           >
+-            Overview
++            概览
+           </router-link>
+           <router-link
+@@ -67,5 +68,5 @@
+             @click="closeSidebar"
+           >
+-            Clients
++            客户端
+           </router-link>
+           <router-link
+@@ -79,5 +80,5 @@
+             @click="closeSidebar"
+           >
+-            Proxies
++            代理
+           </router-link>
+         </nav>
+@@ -89,7 +90,9 @@
+     </div>
+   </div>
++  </el-config-provider>
+ </template>
+ 
+ <script setup lang="ts">
++import zhCn from 'element-plus/es/locale/lang/zh-cn' 
+ import { ref, watch } from 'vue'
+ import { useRoute } from 'vue-router'
+--- a/web/frps/src/api/http.ts
++++ b/web/frps/src/api/http.ts
+@@ -72,5 +72,5 @@
+ 
+   if (!envelope || typeof envelope.code !== 'number') {
+-    throw new Error('Invalid API v2 response')
++    throw new Error('API v2 响应无效')
+   }
+ 
+--- a/web/frps/src/components/ClientCard.vue
++++ b/web/frps/src/components/ClientCard.vue
+@@ -40,5 +40,5 @@
+     <div class="card-action">
+       <div class="status-badge" :class="client.online ? 'online' : 'offline'">
+-        {{ client.online ? 'Online' : 'Offline' }}
++        {{ client.online ? '在线' : '离线' }}
+       </div>
+       <el-icon class="arrow-icon"><ArrowRight /></el-icon>
+--- a/web/frps/src/components/ProxyCard.vue
++++ b/web/frps/src/components/ProxyCard.vue
+@@ -12,13 +12,13 @@
+         <div class="card-meta">
+           <span v-if="proxy.port" class="meta-item">
+-            <span class="meta-label">Port:</span>
++            <span class="meta-label">端口：</span>
+             <span class="meta-value">{{ proxy.port }}</span>
+           </span>
+           <span class="meta-item">
+-            <span class="meta-label">Connections:</span>
++            <span class="meta-label">连接数：</span>
+             <span class="meta-value">{{ proxy.conns }}</span>
+           </span>
+           <span class="meta-item" v-if="proxy.clientID">
+-            <span class="meta-label">Client:</span>
++            <span class="meta-label">客户端：</span>
+             <span class="meta-value">{{
+               proxy.user ? `${proxy.user}.${proxy.clientID}` : proxy.clientID
+@@ -45,5 +45,5 @@
+ 
+         <div class="status-badge" :class="proxy.status">
+-          {{ proxy.status }}
++          {{ proxy.status === 'online' ? '在线' : proxy.status === 'offline' ? '离线' : proxy.status }}
+         </div>
+       </div>
+--- a/web/frps/src/components/Traffic.vue
++++ b/web/frps/src/components/Traffic.vue
+@@ -17,5 +17,5 @@
+           <div class="bars-group">
+             <el-tooltip
+-              :content="`In: ${formatFileSize(item.in)}`"
++              :content="`入站：${formatFileSize(item.in)}`"
+               placement="top"
+             >
+@@ -26,5 +26,5 @@
+             </el-tooltip>
+             <el-tooltip
+-              :content="`Out: ${formatFileSize(item.out)}`"
++              :content="`出站：${formatFileSize(item.out)}`"
+               placement="top"
+             >
+@@ -42,9 +42,9 @@
+     <!-- Legend -->
+     <div v-if="!loading && chartData.length > 0" class="legend">
+-      <div class="legend-item"><span class="dot in"></span> Traffic In</div>
+-      <div class="legend-item"><span class="dot out"></span> Traffic Out</div>
++      <div class="legend-item"><span class="dot in"></span> 入站流量</div>
++      <div class="legend-item"><span class="dot out"></span> 出站流量</div>
+     </div>
+ 
+-    <el-empty v-else-if="!loading" description="No traffic data" />
++    <el-empty v-else-if="!loading" description="暂无流量数据" />
+   </div>
+ </template>
+@@ -103,5 +103,5 @@
+       ElMessage({
+         showClose: true,
+-        message: 'Get traffic info failed! ' + err,
++        message: '获取流量数据失败：' + err,
+         type: 'warning',
+       })
+--- a/web/frps/src/utils/client.ts
++++ b/web/frps/src/utils/client.ts
+@@ -48,5 +48,5 @@
+   get wireProtocolLabel(): string {
+     if (!this.wireProtocol) return ''
+-    return `Protocol ${this.wireProtocol}`
++    return `协议 ${this.wireProtocol}`
+   }
+ 
+--- a/web/frps/src/utils/format.ts
++++ b/web/frps/src/utils/format.ts
+@@ -3,19 +3,19 @@
+ 
+   let interval = seconds / 31536000
+-  if (interval > 1) return Math.floor(interval) + ' years ago'
++  if (interval > 1) return Math.floor(interval) + ' 年前'
+ 
+   interval = seconds / 2592000
+-  if (interval > 1) return Math.floor(interval) + ' months ago'
++  if (interval > 1) return Math.floor(interval) + ' 个月前'
+ 
+   interval = seconds / 86400
+-  if (interval > 1) return Math.floor(interval) + ' days ago'
++  if (interval > 1) return Math.floor(interval) + ' 天前'
+ 
+   interval = seconds / 3600
+-  if (interval > 1) return Math.floor(interval) + ' hours ago'
++  if (interval > 1) return Math.floor(interval) + ' 小时前'
+ 
+   interval = seconds / 60
+-  if (interval > 1) return Math.floor(interval) + ' minutes ago'
++  if (interval > 1) return Math.floor(interval) + ' 分钟前'
+ 
+-  return Math.floor(seconds) + ' seconds ago'
++  return Math.floor(seconds) + ' 秒前'
+ }
+ 
+--- a/web/frps/src/views/ClientDetail.vue
++++ b/web/frps/src/views/ClientDetail.vue
+@@ -6,5 +6,5 @@
+         <el-icon><ArrowLeft /></el-icon>
+       </a>
+-      <router-link to="/clients" class="breadcrumb-item">Clients</router-link>
++      <router-link to="/clients" class="breadcrumb-item">客户端</router-link>
+       <span class="breadcrumb-separator">/</span>
+       <span class="breadcrumb-current">{{
+@@ -47,5 +47,5 @@
+                 :class="client.online ? 'online' : 'offline'"
+               >
+-                {{ client.online ? 'Online' : 'Offline' }}
++                {{ client.online ? '在线' : '离线' }}
+               </span>
+             </div>
+@@ -55,22 +55,22 @@
+           <div class="info-section">
+             <div class="info-item">
+-              <span class="info-label">Connections</span>
++              <span class="info-label">连接数</span>
+               <span class="info-value">{{ client.status.curConns }}</span>
+             </div>
+             <div class="info-item">
+-              <span class="info-label">Run ID</span>
++              <span class="info-label">运行 ID</span>
+               <span class="info-value">{{ client.runID }}</span>
+             </div>
+             <div v-if="client.wireProtocol" class="info-item">
+-              <span class="info-label">Protocol</span>
++              <span class="info-label">协议</span>
+               <span class="info-value">{{ client.wireProtocol }}</span>
+             </div>
+             <div class="info-item">
+-              <span class="info-label">First Connected</span>
++              <span class="info-label">首次连接</span>
+               <span class="info-value">{{ client.firstConnectedAgo }}</span>
+             </div>
+             <div class="info-item">
+               <span class="info-label">{{
+-                client.online ? 'Connected' : 'Disconnected'
++                client.online ? '最近连接' : '断开时间'
+               }}</span>
+               <span class="info-value">{{
+@@ -85,10 +85,10 @@
+           <div class="proxies-header">
+             <div class="proxies-title">
+-              <h2>Proxies</h2>
++              <h2>代理</h2>
+               <span class="proxies-count">{{ total }}</span>
+             </div>
+             <el-input
+               v-model="proxySearch"
+-              placeholder="Search proxies..."
++              placeholder="搜索代理…"
+               :prefix-icon="Search"
+               clearable
+@@ -99,5 +99,5 @@
+             <div v-if="proxiesLoading" class="loading-state">
+               <el-icon class="is-loading"><Loading /></el-icon>
+-              <span>Loading...</span>
++              <span>加载中…</span>
+             </div>
+             <div v-else-if="proxies.length > 0" class="proxies-list">
+@@ -110,8 +110,8 @@
+             </div>
+             <div v-else-if="proxySearch.trim()" class="empty-state">
+-              <p>No proxies match "{{ proxySearch }}"</p>
++              <p>没有与“{{ proxySearch }}”匹配的代理</p>
+             </div>
+             <div v-else class="empty-state">
+-              <p>No proxies found</p>
++              <p>没有找到代理</p>
+             </div>
+           </div>
+@@ -131,8 +131,8 @@
+ 
+       <div v-else-if="!loading" class="not-found">
+-        <h2>Client not found</h2>
+-        <p>The client doesn't exist or has been removed.</p>
++        <h2>找不到客户端</h2>
++        <p>该客户端不存在或已移除。</p>
+         <router-link to="/clients">
+-          <el-button type="primary">Back to Clients</el-button>
++          <el-button type="primary">返回客户端列表</el-button>
+         </router-link>
+       </div>
+@@ -208,5 +208,5 @@
+     return true
+   } catch (error: any) {
+-    ElMessage.error('Failed to fetch client: ' + error.message)
++    ElMessage.error('获取客户端失败：' + error.message)
+     return false
+   } finally {
+@@ -307,5 +307,5 @@
+   } catch (error: any) {
+     if (seq !== requestSeq) return
+-    ElMessage.error('Failed to fetch proxies: ' + error.message)
++    ElMessage.error('获取代理列表失败：' + error.message)
+   } finally {
+     if (seq === requestSeq) {
+--- a/web/frps/src/views/Clients.vue
++++ b/web/frps/src/views/Clients.vue
+@@ -4,6 +4,6 @@
+       <div class="header-top">
+         <div class="title-section">
+-          <h1 class="page-title">Clients</h1>
+-          <p class="page-subtitle">Manage connected clients and their status</p>
++          <h1 class="page-title">客户端</h1>
++          <p class="page-subtitle">查看客户端及其连接状态</p>
+         </div>
+         <div class="status-tabs">
+@@ -27,5 +27,5 @@
+         <el-input
+           v-model="searchText"
+-          placeholder="Search clients..."
++          placeholder="搜索客户端…"
+           :prefix-icon="Search"
+           clearable
+@@ -44,5 +44,5 @@
+       </div>
+       <div v-else-if="!loading" class="empty-state">
+-        <el-empty description="No clients found" />
++        <el-empty description="没有找到客户端" />
+       </div>
+     </div>
+@@ -85,15 +85,15 @@
+   {
+     value: 'all' as const,
+-    label: 'All',
++    label: '全部',
+     count: statusFilter.value === 'all' ? total.value : null,
+   },
+   {
+     value: 'online' as const,
+-    label: 'Online',
++    label: '在线',
+     count: statusFilter.value === 'online' ? total.value : null,
+   },
+   {
+     value: 'offline' as const,
+-    label: 'Offline',
++    label: '离线',
+     count: statusFilter.value === 'offline' ? total.value : null,
+   },
+@@ -127,5 +127,5 @@
+     ElMessage({
+       showClose: true,
+-      message: 'Failed to fetch clients: ' + error.message,
++      message: '获取客户端列表失败：' + error.message,
+       type: 'error',
+     })
+--- a/web/frps/src/views/Proxies.vue
++++ b/web/frps/src/views/Proxies.vue
+@@ -4,15 +4,15 @@
+       <div class="header-top">
+         <div class="title-section">
+-          <h1 class="page-title">Proxies</h1>
+-          <p class="page-subtitle">View and manage all proxy configurations</p>
++          <h1 class="page-title">代理</h1>
++          <p class="page-subtitle">查看和管理所有代理配置</p>
+         </div>
+ 
+         <div class="actions-section">
+           <ActionButton variant="outline" size="small" @click="refreshData">
+-            Refresh
++            刷新
+           </ActionButton>
+ 
+           <ActionButton variant="outline" size="small" danger @click="showClearDialog = true">
+-            Clear Offline
++            清除离线代理
+           </ActionButton>
+         </div>
+@@ -23,5 +23,5 @@
+           <el-input
+             v-model="searchText"
+-            placeholder="Search proxies..."
++            placeholder="搜索代理…"
+             :prefix-icon="Search"
+             clearable
+@@ -54,5 +54,5 @@
+       </div>
+       <div v-else-if="!loading" class="empty-state">
+-        <el-empty description="No proxies found" />
++        <el-empty description="没有找到代理" />
+       </div>
+     </div>
+@@ -72,7 +72,7 @@
+     <ConfirmDialog
+       v-model="showClearDialog"
+-      title="Clear Offline"
+-      message="Are you sure you want to clear all offline proxies?"
+-      confirm-text="Clear"
++      title="清除离线代理"
++      message="确定要清除所有离线代理吗？"
++      confirm-text="清除"
+       danger
+       @confirm="handleClearConfirm"
+@@ -111,5 +111,5 @@
+ 
+ const proxyTypes = [
+-  { label: 'All', value: 'all' },
++  { label: '全部', value: 'all' },
+   { label: 'TCP', value: 'tcp' },
+   { label: 'UDP', value: 'udp' },
+@@ -241,5 +241,5 @@
+     ElMessage({
+       showClose: true,
+-      message: 'Failed to fetch proxies: ' + error.message,
++      message: '获取代理列表失败：' + error.message,
+       type: 'error',
+     })
+@@ -288,5 +288,5 @@
+     await apiClearOfflineProxies()
+     ElMessage({
+-      message: 'Successfully cleared offline proxies',
++      message: '已清除离线代理',
+       type: 'success',
+     })
+@@ -294,5 +294,5 @@
+   } catch (err: any) {
+     ElMessage({
+-      message: 'Failed to clear offline proxies: ' + err.message,
++      message: '清除离线代理失败：' + err.message,
+       type: 'warning',
+     })
+--- a/web/frps/src/views/ProxyDetail.vue
++++ b/web/frps/src/views/ProxyDetail.vue
+@@ -7,5 +7,5 @@
+       </a>
+       <template v-if="fromClient">
+-        <router-link to="/clients" class="breadcrumb-item">Clients</router-link>
++        <router-link to="/clients" class="breadcrumb-item">客户端</router-link>
+         <span class="breadcrumb-separator">/</span>
+         <router-link :to="`/clients/${fromClient}`" class="breadcrumb-item">{{
+@@ -15,5 +15,5 @@
+       </template>
+       <template v-else>
+-        <router-link to="/proxies" class="breadcrumb-item">Proxies</router-link>
++        <router-link to="/proxies" class="breadcrumb-item">代理</router-link>
+         <span class="breadcrumb-separator">/</span>
+         <router-link
+@@ -45,5 +45,5 @@
+                 <span class="type-tag">{{ proxy.type.toUpperCase() }}</span>
+                 <span class="status-badge" :class="proxy.status">
+-                  {{ proxy.status }}
++                  {{ proxy.status === 'online' ? '在线' : proxy.status === 'offline' ? '离线' : proxy.status }}
+                 </span>
+               </div>
+@@ -63,9 +63,9 @@
+                 <span v-if="proxy.lastStartTime" class="meta-text">
+                   <span class="meta-sep">·</span>
+-                  Last Started {{ proxy.lastStartTime }}
++                  上次启动 {{ proxy.lastStartTime }}
+                 </span>
+                 <span v-if="proxy.lastCloseTime" class="meta-text">
+                   <span class="meta-sep">·</span>
+-                  Last Closed {{ proxy.lastCloseTime }}
++                  上次关闭 {{ proxy.lastCloseTime }}
+                 </span>
+               </div>
+@@ -77,13 +77,13 @@
+         <div class="stats-bar">
+           <div v-if="proxy.port" class="stats-item">
+-            <span class="stats-label">Port</span>
++            <span class="stats-label">端口</span>
+             <span class="stats-value">{{ proxy.port }}</span>
+           </div>
+           <div class="stats-item">
+-            <span class="stats-label">Connections</span>
++            <span class="stats-label">连接数</span>
+             <span class="stats-value">{{ proxy.conns }}</span>
+           </div>
+           <div class="stats-item">
+-            <span class="stats-label">Traffic</span>
++            <span class="stats-label">流量</span>
+             <span class="stats-value">↓ {{ formatTrafficValue(proxy.trafficIn) }} <small>{{ formatTrafficUnit(proxy.trafficIn) }}</small> / ↑ {{ formatTrafficValue(proxy.trafficOut) }} <small>{{ formatTrafficUnit(proxy.trafficOut) }}</small></span>
+           </div>
+@@ -94,5 +94,5 @@
+           <div class="config-section-header">
+             <el-icon><Setting /></el-icon>
+-            <h2>Configuration</h2>
++            <h2>配置</h2>
+           </div>
+ 
+@@ -104,7 +104,7 @@
+               </div>
+               <div class="config-item-content">
+-                <span class="config-item-label">Encryption</span>
++                <span class="config-item-label">加密</span>
+                 <span class="config-item-value">{{
+-                  proxy.encryption ? 'Enabled' : 'Disabled'
++                  proxy.encryption ? '已启用' : '已禁用'
+                 }}</span>
+               </div>
+@@ -116,7 +116,7 @@
+               </div>
+               <div class="config-item-content">
+-                <span class="config-item-label">Compression</span>
++                <span class="config-item-label">压缩</span>
+                 <span class="config-item-value">{{
+-                  proxy.compression ? 'Enabled' : 'Disabled'
++                  proxy.compression ? '已启用' : '已禁用'
+                 }}</span>
+               </div>
+@@ -128,5 +128,5 @@
+               </div>
+               <div class="config-item-content">
+-                <span class="config-item-label">Custom Domains</span>
++                <span class="config-item-label">自定义域名</span>
+                 <span class="config-item-value">{{ proxy.customDomains }}</span>
+               </div>
+@@ -138,5 +138,5 @@
+               </div>
+               <div class="config-item-content">
+-                <span class="config-item-label">Subdomain</span>
++                <span class="config-item-label">子域名</span>
+                 <span class="config-item-value">{{ proxy.subdomain }}</span>
+               </div>
+@@ -148,5 +148,5 @@
+               </div>
+               <div class="config-item-content">
+-                <span class="config-item-label">Locations</span>
++                <span class="config-item-label">路径</span>
+                 <span class="config-item-value">{{ proxy.locations }}</span>
+               </div>
+@@ -158,5 +158,5 @@
+               </div>
+               <div class="config-item-content">
+-                <span class="config-item-label">Host Rewrite</span>
++                <span class="config-item-label">改写主机头</span>
+                 <span class="config-item-value">{{
+                   proxy.hostHeaderRewrite
+@@ -170,5 +170,5 @@
+               </div>
+               <div class="config-item-content">
+-                <span class="config-item-label">Multiplexer</span>
++                <span class="config-item-label">多路复用器</span>
+                 <span class="config-item-value">{{ proxy.multiplexer }}</span>
+               </div>
+@@ -180,5 +180,5 @@
+               </div>
+               <div class="config-item-content">
+-                <span class="config-item-label">Route By HTTP User</span>
++                <span class="config-item-label">按 HTTP 用户路由</span>
+                 <span class="config-item-value">{{
+                   proxy.routeByHTTPUser
+@@ -205,5 +205,5 @@
+         <div class="traffic-card">
+           <div class="traffic-header">
+-            <h2>Traffic Statistics</h2>
++            <h2>流量统计</h2>
+           </div>
+           <div class="traffic-body">
+@@ -214,8 +214,8 @@
+ 
+       <div v-else-if="!loading" class="not-found">
+-        <h2>Proxy not found</h2>
+-        <p>The proxy doesn't exist or has been removed.</p>
++        <h2>找不到代理</h2>
++        <p>该代理不存在或已移除。</p>
+         <router-link to="/proxies">
+-          <el-button type="primary">Back to Proxies</el-button>
++          <el-button type="primary">返回代理列表</el-button>
+         </router-link>
+       </div>
+@@ -398,5 +398,5 @@
+     }
+   } catch (error: any) {
+-    ElMessage.error('Failed to fetch proxy: ' + error.message)
++    ElMessage.error('获取代理失败：' + error.message)
+   } finally {
+     loading.value = false
+--- a/web/frps/src/views/ServerOverview.vue
++++ b/web/frps/src/views/ServerOverview.vue
+@@ -4,8 +4,8 @@
+       <el-col :xs="24" :sm="12" :lg="6">
+         <StatCard
+-          label="Clients"
++          label="客户端"
+           :value="data.status.clientCounts"
+           type="clients"
+-          subtitle="Connected clients"
++          subtitle="已连接的客户端"
+           to="/clients"
+         />
+@@ -13,8 +13,8 @@
+       <el-col :xs="24" :sm="12" :lg="6">
+         <StatCard
+-          label="Proxies"
++          label="代理"
+           :value="proxyCounts"
+           type="proxies"
+-          subtitle="Active proxies"
++          subtitle="活跃代理"
+           to="/proxies/tcp"
+         />
+@@ -22,16 +22,16 @@
+       <el-col :xs="24" :sm="12" :lg="6">
+         <StatCard
+-          label="Connections"
++          label="连接数"
+           :value="data.status.curConns"
+           type="connections"
+-          subtitle="Current connections"
++          subtitle="当前连接"
+         />
+       </el-col>
+       <el-col :xs="24" :sm="12" :lg="6">
+         <StatCard
+-          label="Traffic"
++          label="流量"
+           :value="formatTrafficTotal()"
+           type="traffic"
+-          subtitle="Total today"
++          subtitle="今日总流量"
+         />
+       </el-col>
+@@ -43,6 +43,6 @@
+           <template #header>
+             <div class="card-header">
+-              <span class="card-title">Network Traffic</span>
+-              <el-tag size="small" type="info">Today</el-tag>
++              <span class="card-title">网络流量</span>
++              <el-tag size="small" type="info">今天</el-tag>
+             </div>
+           </template>
+@@ -53,5 +53,5 @@
+               </div>
+               <div class="traffic-info">
+-                <div class="label">Inbound</div>
++                <div class="label">入站</div>
+                 <div class="value">
+                   {{ formatFileSize(data.status.totalTrafficIn) }}
+@@ -65,5 +65,5 @@
+               </div>
+               <div class="traffic-info">
+-                <div class="label">Outbound</div>
++                <div class="label">出站</div>
+                 <div class="value">
+                   {{ formatFileSize(data.status.totalTrafficOut) }}
+@@ -78,6 +78,6 @@
+           <template #header>
+             <div class="card-header">
+-              <span class="card-title">Proxy Types</span>
+-              <el-tag size="small" type="info">Now</el-tag>
++              <span class="card-title">代理类型</span>
++              <el-tag size="small" type="info">当前</el-tag>
+             </div>
+           </template>
+@@ -93,5 +93,5 @@
+             </div>
+             <div v-if="!hasActiveProxies" class="no-data">
+-              No active proxies
++              暂无活跃代理
+             </div>
+           </div>
+@@ -103,5 +103,5 @@
+       <template #header>
+         <div class="card-header">
+-          <span class="card-title">Server Configuration</span>
++          <span class="card-title">服务端配置</span>
+           <el-tag size="small" type="success">v{{ data.version }}</el-tag>
+         </div>
+@@ -109,49 +109,49 @@
+       <div class="config-grid">
+         <div class="config-item">
+-          <span class="config-label">Bind Port</span>
++          <span class="config-label">监听端口</span>
+           <span class="config-value">{{ data.config.bindPort }}</span>
+         </div>
+         <div class="config-item" v-if="data.config.kcpBindPort != 0">
+-          <span class="config-label">KCP Port</span>
++          <span class="config-label">KCP 端口</span>
+           <span class="config-value">{{ data.config.kcpBindPort }}</span>
+         </div>
+         <div class="config-item" v-if="data.config.quicBindPort != 0">
+-          <span class="config-label">QUIC Port</span>
++          <span class="config-label">QUIC 端口</span>
+           <span class="config-value">{{ data.config.quicBindPort }}</span>
+         </div>
+         <div class="config-item" v-if="data.config.vhostHTTPPort != 0">
+-          <span class="config-label">HTTP Port</span>
++          <span class="config-label">HTTP 端口</span>
+           <span class="config-value">{{ data.config.vhostHTTPPort }}</span>
+         </div>
+         <div class="config-item" v-if="data.config.vhostHTTPSPort != 0">
+-          <span class="config-label">HTTPS Port</span>
++          <span class="config-label">HTTPS 端口</span>
+           <span class="config-value">{{ data.config.vhostHTTPSPort }}</span>
+         </div>
+         <div class="config-item" v-if="data.config.tcpmuxHTTPConnectPort != 0">
+-          <span class="config-label">TCPMux Port</span>
++          <span class="config-label">TCPMux 端口</span>
+           <span class="config-value">{{ data.config.tcpmuxHTTPConnectPort }}</span>
+         </div>
+         <div class="config-item" v-if="data.config.subdomainHost != ''">
+-          <span class="config-label">Subdomain Host</span>
++          <span class="config-label">子域名后缀</span>
+           <span class="config-value">{{ data.config.subdomainHost }}</span>
+         </div>
+         <div class="config-item">
+-          <span class="config-label">Max Pool Count</span>
++          <span class="config-label">最大连接池大小</span>
+           <span class="config-value">{{ data.config.maxPoolCount }}</span>
+         </div>
+         <div class="config-item">
+-          <span class="config-label">Max Ports/Client</span>
++          <span class="config-label">每个客户端的端口上限</span>
+           <span class="config-value">{{ maxPortsPerClientLabel }}</span>
+         </div>
+         <div class="config-item" v-if="data.config.allowPortsStr != ''">
+-          <span class="config-label">Allow Ports</span>
++          <span class="config-label">允许使用的端口</span>
+           <span class="config-value">{{ data.config.allowPortsStr }}</span>
+         </div>
+         <div class="config-item" v-if="data.config.tlsForce">
+-          <span class="config-label">TLS Force</span>
+-          <el-tag size="small" type="warning">Enabled</el-tag>
++          <span class="config-label">强制 TLS</span>
++          <el-tag size="small" type="warning">已启用</el-tag>
+         </div>
+         <div class="config-item">
+-          <span class="config-label">Heartbeat Timeout</span>
++          <span class="config-label">心跳超时</span>
+           <span class="config-value">{{ data.config.heartbeatTimeout }}s</span>
+         </div>
+@@ -208,5 +208,5 @@
+ const maxPortsPerClientLabel = computed(() => {
+   const value = data.value.config.maxPortsPerClient
+-  return value === 0 ? 'no limit' : String(value)
++  return value === 0 ? '无限制' : String(value)
+ })
+ 
+@@ -224,5 +224,5 @@
+     ElMessage({
+       showClose: true,
+-      message: 'Get server info from frps failed!',
++      message: '获取服务端信息失败！',
+       type: 'error',
+     })
+--- a/web/shared/components/ConfirmDialog.vue
++++ b/web/shared/components/ConfirmDialog.vue
+@@ -43,6 +43,6 @@
+   }>(),
+   {
+-    confirmText: 'Confirm',
+-    cancelText: 'Cancel',
++    confirmText: '确认',
++    cancelText: '取消',
+     danger: false,
+     loading: false,
+--- a/web/shared/components/FilterDropdown.vue
++++ b/web/shared/components/FilterDropdown.vue
+@@ -43,5 +43,5 @@
+ 
+ const props = withDefaults(defineProps<Props>(), {
+-  allLabel: 'All',
++  allLabel: '全部',
+   width: 150,
+ })
+--- a/web/shared/components/PopoverMenu.vue
++++ b/web/shared/components/PopoverMenu.vue
+@@ -103,5 +103,5 @@
+   fullWidth: false,
+   filterable: false,
+-  filterPlaceholder: 'Search...',
++  filterPlaceholder: '搜索…',
+   displayValue: '',
+   clearable: false,

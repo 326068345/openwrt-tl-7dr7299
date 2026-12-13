@@ -1,0 +1,4 @@
+set -eu
+mkdir -p "$1"
+export results=$1
+printf '%s\n' delayed normal special firstboot conflict nocreds baduser repeat empty missing legacy invalid cold|xargs -P 4 -I@ bash -c 'bash tests/run "$1" >"$results/$1.log" 2>&1 && tail -1 "$results/$1.log" || { tail -10 "$results/$1.log";exit 1; }' _ @

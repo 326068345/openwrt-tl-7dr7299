@@ -1,0 +1,1430 @@
+--- a/mt_wifi/ap/ap.c
++++ b/mt_wifi/ap/ap.c
+@@ -9286,9 +9286,19 @@
+ 		"(caller:%pS), wdev(%d)\n", OS_TRACE, wdev->wdev_idx);
+ 
+ 	if (WDEV_BSS_STATE(wdev) == BSS_INIT) {
++#ifdef AP_GTK_CONFIRM
++		if (!wifi_sys_linkup(wdev, NULL) ||
++		    ap_gtk_boot_blocked(wdev->sys_handle, wdev))
++			return FALSE;
++#else
+ 		wifi_sys_linkup(wdev, NULL);
++#endif
+ 		APStartRekeyTimer(wdev->sys_handle, wdev);
+ 	}
++#ifdef AP_GTK_CONFIRM
++	if (ap_gtk_boot_blocked(wdev->sys_handle, wdev))
++		return FALSE;
++#endif
+ 
+ 	OPSTATUS_SET_FLAG_WDEV(wdev, fOP_AP_STATUS_MEDIA_STATE_CONNECTED);
+ 	return TRUE;
+--- a/mt_wifi/ap/ap_data.c
++++ b/mt_wifi/ap/ap_data.c
+@@ -444,6 +444,11 @@
+ #endif
+ 
+ 	/* if sta rec isn't valid, don't allow pkt tx */
++#ifdef AP_GTK_CONFIRM
++	/* Block native BMC during unresolved boot or key installation. */
++	if (wcid == wdev->tr_tb_idx && ap_gtk_tx_blocked(pAd, wdev))
++		return NDIS_STATUS_FAILURE;
++#endif
+ 	pTmpEntry = entry_get(pAd, wcid);
+ 	if (!pTmpEntry) {
+ 		MTWF_DBG(pAd, DBG_CAT_TX, CATTX_SEC_TX, DBG_LVL_INFO,
+@@ -617,6 +622,11 @@
+ 	}
+ 
+ 	/* if sta rec isn't valid, don't allow pkt tx */
++#ifdef AP_GTK_CONFIRM
++	/* Block native BMC during unresolved boot or key installation. */
++	if (wcid == wdev->tr_tb_idx && ap_gtk_tx_blocked(pAd, wdev))
++		return NDIS_STATUS_FAILURE;
++#endif
+ 	pTmpEntry = entry_get(pAd, wcid);
+ 	if (!pTmpEntry) {
+ 		MTWF_DBG(pAd, DBG_CAT_TX, CATTX_DATA, DBG_LVL_INFO,
+@@ -981,7 +991,11 @@
+ 		if (!IS_CIPHER_NONE(wdev->SecConfig.GroupCipher)) {
+ 			/* Change pTxBlk->CipherAlg non zero for TxD ref */
+ 			pTxBlk->CipherAlg = wdev->SecConfig.GroupCipher;
++#ifdef AP_GTK_CONFIRM
++			pTxBlk->KeyIdx = ap_gtk_tx_idx(pAd, wdev);
++#else
+ 			pTxBlk->KeyIdx =  wdev->SecConfig.GroupKeyId;
++#endif
+ 			if (IS_CIPHER_WEP(wdev->SecConfig.GroupCipher)) {
+ 				pTxBlk->pKey = (PCIPHER_KEY)&(wdev->SecConfig.WepKey[pTxBlk->KeyIdx]);
+ 			} else {
+--- a/mt_wifi/ap/ap_sec.c
++++ b/mt_wifi/ap/ap_sec.c
+@@ -466,6 +466,423 @@
+ 	return TRUE;
+ }
+ 
++#ifdef AP_GTK_CONFIRM
++/* All token/state transitions are short. Never hold this lock over MCU I/O. */
++static DEFINE_SPINLOCK(ap_gtk_lock);
++static UINT64 ap_gtk_seq;
++
++static BSS_STRUCT *ap_gtk_bss(RTMP_ADAPTER *ad, struct wifi_dev *wdev)
++{
++	UINT idx = wdev->func_idx;
++
++	if (idx >= MAX_BEACON_NUM || &ad->ApCfg.MBSSID[idx].wdev != wdev)
++		return NULL;
++	return &ad->ApCfg.MBSSID[idx];
++}
++
++static void ap_gtk_reset(RTMP_ADAPTER *ad, struct wifi_dev *wdev, BOOLEAN stop)
++{
++	BSS_STRUCT *bss = ap_gtk_bss(ad, wdev);
++	unsigned long flags;
++
++	if (!bss)
++		return;
++	spin_lock_irqsave(&ap_gtk_lock, flags);
++	bss->gtk_cookie = 0;
++	bss->gtk_stopped = stop;
++	bss->gtk_retry_wait = 0;
++	bss->gtk_retry_used = FALSE;
++	bss->gtk_retry_owner = 0;
++	memzero_explicit(&bss->gtk_prev, sizeof(bss->gtk_prev));
++	WRITE_ONCE(bss->gtk_tx_hold, stop);
++	if (!stop)
++		WRITE_ONCE(bss->gtk_boot_required, FALSE);
++	wdev->SecConfig.GroupReKeyInstallCountDown = 0;
++	wdev->SecConfig.Handshake.GTKState = stop ? REKEY_FAILURE : REKEY_NEGOTIATING;
++	spin_unlock_irqrestore(&ap_gtk_lock, flags);
++}
++
++/* This is a broadcast admission check, not a firmware state query. */
++BOOLEAN ap_gtk_boot_blocked(RTMP_ADAPTER *ad, struct wifi_dev *wdev)
++{
++	BSS_STRUCT *bss = ap_gtk_bss(ad, wdev);
++
++	return bss && READ_ONCE(bss->gtk_boot_required);
++}
++
++BOOLEAN ap_gtk_rejected(RTMP_ADAPTER *ad, struct wifi_dev *wdev)
++{
++	BSS_STRUCT *bss = ap_gtk_bss(ad, wdev);
++	unsigned long flags;
++	BOOLEAN failed;
++
++	spin_lock_irqsave(&ap_gtk_lock, flags);
++	failed = bss && (bss->gtk_stopped || bss->gtk_boot_required ||
++			  wdev->SecConfig.Handshake.GTKState == REKEY_FAILURE);
++	spin_unlock_irqrestore(&ap_gtk_lock, flags);
++	return failed;
++}
++
++BOOLEAN ap_gtk_tx_blocked(RTMP_ADAPTER *ad, struct wifi_dev *wdev)
++{
++	BSS_STRUCT *bss = ap_gtk_bss(ad, wdev);
++
++	return bss && (READ_ONCE(bss->gtk_boot_required) || READ_ONCE(bss->gtk_tx_hold));
++}
++
++/* Group EAPOL advertises the proposal. The software TX path still uses the active slot. */
++UCHAR ap_gtk_tx_idx(RTMP_ADAPTER *ad, struct wifi_dev *wdev)
++{
++	BSS_STRUCT *bss = ap_gtk_bss(ad, wdev);
++	unsigned long flags;
++	UCHAR id;
++
++	spin_lock_irqsave(&ap_gtk_lock, flags);
++	id = bss && bss->gtk_prev.published ? bss->gtk_prev.id : wdev->SecConfig.GroupKeyId;
++	spin_unlock_irqrestore(&ap_gtk_lock, flags);
++	return id;
++}
++
++static UINT64 ap_gtk_start(RTMP_ADAPTER *ad, struct wifi_dev *wdev, BOOLEAN initial,
++			   UINT64 recovery)
++{
++	BSS_STRUCT *bss = ap_gtk_bss(ad, wdev);
++	unsigned long flags;
++	UINT64 cookie = 0;
++
++	if (!bss)
++		return 0;
++	spin_lock_irqsave(&ap_gtk_lock, flags);
++	if (!bss->gtk_stopped && !bss->gtk_cookie &&
++	    (initial || !bss->gtk_boot_required) &&
++	    (!recovery || (bss->gtk_retry_owner == recovery && !bss->gtk_retry_used &&
++			  wdev->SecConfig.Handshake.GTKState == REKEY_FAILURE))) {
++		bss->gtk_retry_used = recovery != 0;
++		bss->gtk_retry_owner = 0;
++		bss->gtk_retry_wait = 0;
++		/* A key-only timer job cannot create a missing BMC station. */
++		if (initial)
++			WRITE_ONCE(bss->gtk_boot_required, TRUE);
++		if (!++ap_gtk_seq)
++			++ap_gtk_seq;
++		cookie = bss->gtk_cookie = ap_gtk_seq;
++		wdev->SecConfig.GroupReKeyInstallCountDown = 0;
++		wdev->SecConfig.Handshake.GTKState =
++			initial ? REKEY_INSTALL_PENDING : REKEY_NEGOTIATING;
++	}
++	spin_unlock_irqrestore(&ap_gtk_lock, flags);
++	return cookie;
++}
++
++UINT64 ap_gtk_begin(RTMP_ADAPTER *ad, struct wifi_dev *wdev, BOOLEAN initial)
++{
++	return ap_gtk_start(ad, wdev, initial, 0);
++}
++
++/* A single new rotation, never a replay of a submitted key. */
++static UINT64 ap_gtk_recovery(RTMP_ADAPTER *ad, BSS_STRUCT *bss)
++{
++	unsigned long flags;
++	UINT64 owner = 0;
++	struct wifi_dev *wdev = &bss->wdev;
++	UINT i;
++
++	spin_lock_irqsave(&ap_gtk_lock, flags);
++	if (bss->gtk_retry_wait && !--bss->gtk_retry_wait &&
++	    !bss->gtk_cookie && !bss->gtk_stopped && !bss->gtk_boot_required &&
++	    !bss->gtk_retry_used && wdev->SecConfig.GroupReKeyMethod == SEC_GROUP_REKEY_TIME &&
++	    wdev->SecConfig.GroupReKeyInterval >= 60)
++		owner = bss->gtk_retry_owner;
++	spin_unlock_irqrestore(&ap_gtk_lock, flags);
++	if (!owner)
++		return 0;
++	for (i = 0; VALID_UCAST_ENTRY_WCID(ad, i); i++) {
++		MAC_TABLE_ENTRY *peer = entry_get(ad, i);
++
++		if (peer && IS_ENTRY_CLIENT(peer) && peer->wdev == wdev &&
++		    peer->func_tb_idx == wdev->func_idx &&
++		    (peer->SecConfig.Handshake.WpaState != AS_PTKINITDONE ||
++		     peer->SecConfig.Handshake.GTKState == REKEY_NEGOTIATING))
++			return 0;
++	}
++	return owner;
++}
++
++/* Derive outside the lock. A stopped or replaced generation must not write live keys. */
++static BOOLEAN ap_gtk_propose(RTMP_ADAPTER *ad, BSS_STRUCT *bss, UINT64 cookie)
++{
++	struct wifi_dev *wdev = &bss->wdev;
++	struct _SECURITY_CONFIG *sec = &wdev->SecConfig;
++	struct ap_gtk_checkpoint *old = &bss->gtk_prev;
++	struct {
++		UCHAR nonce[LEN_KEY_DESC_NONCE], gtk[LEN_MAX_GTK];
++#ifdef DOT11W_PMF_SUPPORT
++		UCHAR igtk[LEN_MAX_IGTK];
++#endif
++#ifdef BCN_PROTECTION_SUPPORT
++		UCHAR bigtk[LEN_MAX_BIGTK];
++#endif
++	} next = {0};
++	unsigned long flags;
++	BOOLEAN ok = FALSE;
++
++	GenRandom(ad, wdev->bssid, next.nonce);
++	WpaDeriveGTK(sec->GMK, next.nonce, wdev->bssid, next.gtk, LEN_MAX_GTK);
++#ifdef DOT11W_PMF_SUPPORT
++	if (sec->PmfCfg.MFPC)
++		PMF_DeriveIGTK(ad, next.igtk);
++#endif
++#ifdef BCN_PROTECTION_SUPPORT
++	if (sec->bcn_prot_cfg.bcn_prot_en)
++		PMF_DeriveIGTK(ad, next.bigtk);
++#endif
++	spin_lock_irqsave(&ap_gtk_lock, flags);
++	if (!cookie || bss->gtk_cookie != cookie || bss->gtk_stopped ||
++	    sec->Handshake.GTKState != REKEY_NEGOTIATING || old->published)
++		goto out;
++	old->id = sec->GroupKeyId;
++	NdisMoveMemory(old->gtk, sec->GTK, sizeof(old->gtk));
++	NdisMoveMemory(old->nonce, sec->Handshake.GNonce, sizeof(old->nonce));
++	old->published = TRUE;
++	NdisMoveMemory(sec->Handshake.GNonce, next.nonce, sizeof(next.nonce));
++	NdisMoveMemory(sec->GTK, next.gtk, sizeof(next.gtk));
++	sec->GroupKeyId = old->id == 1 ? 2 : 1;
++#ifdef DOT11W_PMF_SUPPORT
++	if (sec->PmfCfg.MFPC) {
++		old->igtk_id = sec->PmfCfg.IGTK_KeyIdx;
++		sec->PmfCfg.IGTK_KeyIdx = old->igtk_id == 4 ? 5 : 4;
++		NdisMoveMemory(sec->PmfCfg.IGTK[sec->PmfCfg.IGTK_KeyIdx - 4],
++			       next.igtk, LEN_MAX_IGTK);
++	}
++#endif
++#ifdef BCN_PROTECTION_SUPPORT
++	if (sec->bcn_prot_cfg.bcn_prot_en) {
++		old->bigtk_id = sec->bcn_prot_cfg.bigtk_key_idx;
++		sec->bcn_prot_cfg.bigtk_key_idx = old->bigtk_id == 6 ? 7 : 6;
++		NdisMoveMemory(sec->bcn_prot_cfg.bigtk[sec->bcn_prot_cfg.bigtk_key_idx - 6],
++			       next.bigtk, LEN_MAX_BIGTK);
++	}
++#endif
++	ok = TRUE;
++out:
++	spin_unlock_irqrestore(&ap_gtk_lock, flags);
++	memzero_explicit(&next, sizeof(next));
++	return ok;
++}
++
++/* Called only with ap_gtk_lock held. A local rollback is not a firmware rollback. */
++static VOID ap_gtk_resolve(BSS_STRUCT *bss, BOOLEAN success)
++{
++	struct ap_gtk_checkpoint *old = &bss->gtk_prev;
++	struct _SECURITY_CONFIG *sec = &bss->wdev.SecConfig;
++
++	if (success)
++		WRITE_ONCE(bss->gtk_tx_hold, FALSE);
++	else if (old->published) {
++#ifdef DOT11W_PMF_SUPPORT
++		if (!bss->gtk_retry_used && sec->GroupReKeyMethod == SEC_GROUP_REKEY_TIME &&
++		    sec->GroupReKeyInterval >= 60 && sec->PmfCfg.MFPC &&
++		    sec->PmfCfg.igtk_cipher == (1U << SEC_CIPHER_BIP_CMAC128) &&
++		    sec->GroupCipher == (1U << SEC_CIPHER_CCMP128)) {
++			bss->gtk_retry_owner = bss->gtk_cookie;
++			bss->gtk_retry_wait = GROUP_MSG1_RETRY_LIMIT + 2;
++		}
++#endif
++		if (old->dispatched || old->peers)
++			WRITE_ONCE(bss->gtk_tx_hold, TRUE);
++		sec->GroupKeyId = old->id;
++		NdisMoveMemory(sec->GTK, old->gtk, sizeof(old->gtk));
++		NdisMoveMemory(sec->Handshake.GNonce, old->nonce, sizeof(old->nonce));
++#ifdef DOT11W_PMF_SUPPORT
++		if (old->igtk_id)
++			sec->PmfCfg.IGTK_KeyIdx = old->igtk_id;
++#endif
++#ifdef BCN_PROTECTION_SUPPORT
++		if (old->bigtk_id)
++			sec->bcn_prot_cfg.bigtk_key_idx = old->bigtk_id;
++#endif
++	}
++	memzero_explicit(old, sizeof(*old));
++}
++
++/* Consume a one-tick delay only during negotiation, never during FW wait. */
++static UINT64 ap_gtk_due(BSS_STRUCT *bss)
++{
++	struct _SECURITY_CONFIG *sec = &bss->wdev.SecConfig;
++	unsigned long flags;
++	UINT64 cookie = 0;
++
++	spin_lock_irqsave(&ap_gtk_lock, flags);
++	if (bss->gtk_cookie && sec->Handshake.GTKState == REKEY_NEGOTIATING &&
++	    sec->GroupReKeyInstallCountDown && !--sec->GroupReKeyInstallCountDown)
++		cookie = bss->gtk_cookie;
++	spin_unlock_irqrestore(&ap_gtk_lock, flags);
++	return cookie;
++}
++
++static BOOLEAN ap_gtk_schedule(BSS_STRUCT *bss, UINT64 cookie, BOOLEAN delay)
++{
++	struct _SECURITY_CONFIG *sec = &bss->wdev.SecConfig;
++	unsigned long flags;
++	BOOLEAN ready = FALSE;
++
++	spin_lock_irqsave(&ap_gtk_lock, flags);
++	if (cookie && cookie == bss->gtk_cookie && sec->Handshake.GTKState == REKEY_NEGOTIATING) {
++		if (delay) {
++			bss->gtk_prev.peers = TRUE;
++			sec->GroupReKeyInstallCountDown = 1;
++		} else {
++			sec->Handshake.GTKState = REKEY_INSTALL_PENDING;
++			ready = TRUE;
++		}
++	}
++	spin_unlock_irqrestore(&ap_gtk_lock, flags);
++	return ready;
++}
++
++static const char *ap_gtk_state_name(BSS_STRUCT *bss)
++{
++	unsigned long flags;
++	const char *state = "idle";
++
++	spin_lock_irqsave(&ap_gtk_lock, flags);
++	if (bss->gtk_stopped)
++		state = "stopped";
++	else if (bss->wdev.SecConfig.Handshake.GTKState == REKEY_FAILURE)
++		state = "failed";
++	else if (bss->wdev.SecConfig.Handshake.GTKState == REKEY_ESTABLISHED)
++		state = "fw-confirmed";
++	else if (bss->wdev.SecConfig.Handshake.GTKState == REKEY_INSTALL_PENDING)
++		state = "pending";
++	else if (bss->gtk_cookie)
++		state = "negotiating";
++	spin_unlock_irqrestore(&ap_gtk_lock, flags);
++	return state;
++}
++
++/* 973 combined CCMP+CMAC must agree with the host proposal in every slot. */
++static BOOLEAN ap_gtk_material(struct _SECURITY_CONFIG *sec, ASIC_SEC_INFO *key)
++{
++#ifdef DOT11W_PMF_SUPPORT
++	UINT id;
++
++	if (sec->GroupCipher != (1U << SEC_CIPHER_CCMP128) || !sec->PmfCfg.MFPC ||
++	    sec->PmfCfg.igtk_cipher != (1U << SEC_CIPHER_BIP_CMAC128))
++		return TRUE;
++	id = sec->PmfCfg.IGTK_KeyIdx;
++	if (key->Cipher != (sec->GroupCipher | sec->PmfCfg.igtk_cipher) ||
++	    (key->KeyIdx != 1 && key->KeyIdx != 2) || key->Key.KeyLen != LEN_CCMP128_TK ||
++	    !NdisEqualMemory(key->Key.Key, sec->GTK, LEN_CCMP128_TK) ||
++	    id < 4 || id > 5 || key->igtk_key_idx != id || key->IGTKKeyLen != LEN_BIP128_IGTK ||
++	    !NdisEqualMemory(key->IGTK, sec->PmfCfg.IGTK[id - 4], LEN_BIP128_IGTK))
++		return FALSE;
++#ifdef BCN_PROTECTION_SUPPORT
++	if (sec->bcn_prot_cfg.bcn_prot_en) {
++		id = sec->bcn_prot_cfg.bigtk_key_idx;
++		return id >= 6 && id <= 7 && key->bigtk_key_idx == id &&
++			key->bigtk_key_len == LEN_BIP128_IGTK &&
++			NdisEqualMemory(key->bigtk, sec->bcn_prot_cfg.bigtk[id - 6], LEN_BIP128_IGTK);
++	}
++	return !key->bigtk_key_len;
++#endif
++#endif
++	return TRUE;
++}
++
++static BOOLEAN ap_gtk_result(RTMP_ADAPTER *ad, ASIC_SEC_INFO *key, UINT64 cookie,
++			     BOOLEAN finish, BOOLEAN dispatch, INT32 result)
++{
++	BSS_STRUCT *bss;
++	struct wifi_dev *wdev;
++	unsigned long flags;
++	BOOLEAN valid = FALSE;
++
++	UINT owner;
++
++	if (!cookie || !key)
++		return FALSE;
++	spin_lock_irqsave(&ap_gtk_lock, flags);
++	owner = key->BssIndex;
++	if (owner >= MAX_BEACON_NUM || ad->ApCfg.MBSSID[owner].gtk_cookie != cookie) {
++		for (owner = 0; owner < MAX_BEACON_NUM; owner++)
++			if (ad->ApCfg.MBSSID[owner].gtk_cookie == cookie)
++				break;
++		if (owner == MAX_BEACON_NUM) {
++			spin_unlock_irqrestore(&ap_gtk_lock, flags);
++			return FALSE;
++		}
++	}
++	bss = &ad->ApCfg.MBSSID[owner];
++	wdev = &bss->wdev;
++	if (cookie == bss->gtk_cookie && !bss->gtk_stopped &&
++	    wdev->SecConfig.Handshake.GTKState == REKEY_INSTALL_PENDING) {
++		valid = key->BssIndex == owner && owner < ad->ApCfg.BssidNum &&
++			wdev->func_idx == owner &&
++			key->Wcid == wdev->bss_info_argument.bmc_wlan_idx &&
++			key->KeyIdx == wdev->SecConfig.GroupKeyId &&
++			ap_gtk_material(&wdev->SecConfig, key) &&
++			key->Operation == SEC_ASIC_ADD_GROUP_KEY && key->Direction == SEC_ASIC_KEY_TX;
++		if (!bss->gtk_boot_required) {
++			if (!bss->gtk_prev.published || (dispatch && bss->gtk_prev.dispatched) ||
++			    (finish && !bss->gtk_prev.dispatched && result == NDIS_STATUS_SUCCESS)) {
++				spin_unlock_irqrestore(&ap_gtk_lock, flags);
++				return FALSE;
++			}
++			if (valid && dispatch) {
++				bss->gtk_prev.dispatched = TRUE;
++				WRITE_ONCE(bss->gtk_tx_hold, TRUE);
++			}
++		}
++		if (finish || !valid) {
++			ap_gtk_resolve(bss, valid && result == NDIS_STATUS_SUCCESS);
++			bss->gtk_cookie = 0;
++			wdev->SecConfig.Handshake.GTKState =
++				valid && result == NDIS_STATUS_SUCCESS ? REKEY_ESTABLISHED : REKEY_FAILURE;
++			if (valid && result == NDIS_STATUS_SUCCESS && bss->gtk_boot_required)
++				WRITE_ONCE(bss->gtk_boot_required, FALSE);
++		}
++	}
++	spin_unlock_irqrestore(&ap_gtk_lock, flags);
++	return valid;
++}
++
++BOOLEAN ap_gtk_current(RTMP_ADAPTER *ad, struct wifi_dev *wdev, UINT64 cookie)
++{
++	BSS_STRUCT *bss = ap_gtk_bss(ad, wdev);
++	unsigned long flags;
++	BOOLEAN valid;
++
++	if (!bss || !cookie)
++		return FALSE;
++	spin_lock_irqsave(&ap_gtk_lock, flags);
++	valid = cookie == bss->gtk_cookie && !bss->gtk_stopped &&
++		wdev->SecConfig.Handshake.GTKState == REKEY_INSTALL_PENDING;
++	spin_unlock_irqrestore(&ap_gtk_lock, flags);
++	return valid;
++}
++
++BOOLEAN ap_gtk_check(RTMP_ADAPTER *ad, ASIC_SEC_INFO *key, UINT64 cookie)
++{
++	return ap_gtk_result(ad, key, cookie, FALSE, FALSE, NDIS_STATUS_FAILURE);
++}
++
++BOOLEAN ap_gtk_dispatch(RTMP_ADAPTER *ad, ASIC_SEC_INFO *key, UINT64 cookie)
++{
++	return ap_gtk_result(ad, key, cookie, FALSE, TRUE, NDIS_STATUS_FAILURE);
++}
++
++BOOLEAN ap_gtk_finish(RTMP_ADAPTER *ad, ASIC_SEC_INFO *key, UINT64 cookie, INT32 result)
++{
++	BOOLEAN accepted = ap_gtk_result(ad, key, cookie, TRUE, FALSE, result);
++
++	if (accepted && result != NDIS_STATUS_SUCCESS)
++		MTWF_DBG(ad, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_ERROR,
++			"GTK install unconfirmed bss=%u wcid=%u ret=%d\n",
++			key->BssIndex, key->Wcid, result);
++	return accepted;
++}
++#endif
++
+ INT ap_key_table_init(
+ 	IN RTMP_ADAPTER * pAd,
+ 	IN struct wifi_dev *wdev)
+@@ -495,6 +912,9 @@
+ 	}
+ 
+ 	pSecConfig = &wdev->SecConfig;
++#ifdef AP_GTK_CONFIRM
++	ap_gtk_reset(pAd, wdev, FALSE);
++#endif
+ #ifndef RT_CFG80211_SUPPORT
+ 	if (pSecConfig->GroupReKeyMethod == SEC_GROUP_REKEY_DISCONNECT)
+ 		repeat = FALSE;
+@@ -620,7 +1040,9 @@
+ 			os_move_mem(pGroupKey->Key, pSecConfig->GTK, LEN_MAX_GTK);
+ #ifdef DOT11W_PMF_SUPPORT
+ 		if (pSecConfig->PmfCfg.MFPC == TRUE) {
+-			os_move_mem(asic_sec_info->IGTK, &pSecConfig->PmfCfg.IGTK[0][0], LEN_MAX_IGTK);
++			UCHAR slot = pSecConfig->PmfCfg.IGTK_KeyIdx == 5 ? 1 : 0;
++
++			os_move_mem(asic_sec_info->IGTK, &pSecConfig->PmfCfg.IGTK[slot][0], LEN_MAX_IGTK);
+ 			if (IS_CIPHER_BIP_CMAC128(pSecConfig->PmfCfg.igtk_cipher) ||
+ 				IS_CIPHER_BIP_GMAC128(pSecConfig->PmfCfg.igtk_cipher))
+ 				asic_sec_info->IGTKKeyLen = LEN_BIP128_IGTK;
+@@ -637,7 +1059,9 @@
+ #endif /* DOT11W_PMF_SUPPORT */
+ #ifdef BCN_PROTECTION_SUPPORT
+ 		if (pSecConfig->bcn_prot_cfg.bcn_prot_en == TRUE) {
+-			os_move_mem(asic_sec_info->bigtk, &pSecConfig->bcn_prot_cfg.bigtk[0][0], LEN_MAX_BIGTK);
++			UCHAR slot = get_bigtk_table_idx(&pSecConfig->bcn_prot_cfg);
++
++			os_move_mem(asic_sec_info->bigtk, &pSecConfig->bcn_prot_cfg.bigtk[slot][0], LEN_MAX_BIGTK);
+ 
+ 			/* assume that pmf is on and igtk cipher is equal to bigtk cipher */
+ 			/* do nothing for asic_sec_info->Cipher assignment due to igtk cipher == bigtk cipher*/
+@@ -648,7 +1072,9 @@
+ #endif
+ 		WPAInstallKey(pAd, asic_sec_info, TRUE, FALSE);
+ 		sta_rec->EnableFeature |= STA_REC_INSTALL_KEY_FEATURE;
++#ifndef AP_GTK_CONFIRM
+ 		pSecConfig->Handshake.GTKState = REKEY_ESTABLISHED;
++#endif
+ 	}
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_INFO,
+@@ -666,6 +1092,9 @@
+ {
+ 	UINT i, apidx;
+ 	ULONG temp_counter = 0;
++#ifdef AP_GTK_CONFIRM
++	UINT64 cookie = 0, recovery = 0;
++#endif
+ 	RTMP_ADAPTER *pAd = (RTMP_ADAPTER *)FunctionContext;
+ 	PRALINK_TIMER_STRUCT pTimer = (PRALINK_TIMER_STRUCT) SystemSpecific3;
+ 	struct wifi_dev *wdev = NULL;
+@@ -682,17 +1111,25 @@
+ 	wdev = &pAd->ApCfg.MBSSID[apidx].wdev;
+ 	pSecConfig = &wdev->SecConfig;
+ 
++#ifdef AP_GTK_CONFIRM
++	recovery = ap_gtk_recovery(pAd, &pAd->ApCfg.MBSSID[apidx]);
++	cookie = ap_gtk_due(&pAd->ApCfg.MBSSID[apidx]);
++	if (cookie)
++		goto INSTALL_KEY;
++#endif
+ 	if (pSecConfig->GroupReKeyMethod != SEC_GROUP_REKEY_DISCONNECT) {
+ 
+ 		if (pSecConfig->GroupReKeyInterval == 0)
+ 			return;
+ 
++#ifndef AP_GTK_CONFIRM
+ 		if (pSecConfig->Handshake.GTKState == REKEY_NEGOTIATING) {
+ 			pSecConfig->GroupReKeyInstallCountDown--;
+ 
+ 			if (pSecConfig->GroupReKeyInstallCountDown == 0)
+ 				goto INSTALL_KEY;
+ 		}
++#endif
+ 
+ 		if (pSecConfig->GroupReKeyMethod == SEC_GROUP_REKEY_TIME)
+ 			temp_counter = (++pSecConfig->GroupPacketCounter);
+@@ -702,11 +1139,20 @@
+ 			return;
+ 	}
+ 
+-	if (temp_counter > pSecConfig->GroupReKeyInterval ||
++	if (
++#ifdef AP_GTK_CONFIRM
++		recovery ||
++#endif
++		temp_counter > pSecConfig->GroupReKeyInterval ||
+ 		pSecConfig->GroupReKeyMethod == SEC_GROUP_REKEY_DISCONNECT) {
+ 		UINT entry_count = 0;
+ 
+ 		pSecConfig->GroupPacketCounter = 0;
++#ifdef AP_GTK_CONFIRM
++		cookie = ap_gtk_start(pAd, wdev, FALSE, recovery);
++		if (!cookie || !ap_gtk_propose(pAd, &pAd->ApCfg.MBSSID[apidx], cookie))
++			return;
++#else
+ 		pSecConfig->Handshake.GTKState = REKEY_NEGOTIATING;
+ 		/* change key index */
+ 		pSecConfig->GroupKeyId = (pSecConfig->GroupKeyId == 1) ? 2 : 1;
+@@ -740,13 +1186,15 @@
+ 		}
+ #endif
+ 
++#endif /* AP_GTK_CONFIRM */
+ 		/* Process 2-way handshaking */
+ 		for (i = 0; VALID_UCAST_ENTRY_WCID(pAd, i); i++) {
+ 			MAC_TABLE_ENTRY  *pEntry = entry_get(pAd, i);
+ 
+ 			if (IS_ENTRY_CLIENT(pEntry)
+ 				&& (pEntry->SecConfig.Handshake.WpaState == AS_PTKINITDONE)
+-				&& (pEntry->func_tb_idx == apidx)) {
++				&& (pEntry->func_tb_idx == apidx)
++				&& (pEntry->wdev == wdev)) {
+ #ifdef A4_CONN
+ 				if (IS_ENTRY_A4(pEntry))
+ 					continue;
+@@ -761,15 +1209,26 @@
+ 
+ 		if (entry_count == 0)
+ 			goto INSTALL_KEY;
++#ifdef AP_GTK_CONFIRM
++		ap_gtk_schedule(&pAd->ApCfg.MBSSID[apidx], cookie, TRUE);
++		if (pSecConfig->GroupReKeyMethod == SEC_GROUP_REKEY_DISCONNECT)
++			RTMPSetTimer(&pSecConfig->GroupRekeyTimer, GROUP_KEY_UPDATE_EXEC_INTV);
++#else
+ 		else
+ 			pSecConfig->GroupReKeyInstallCountDown = 1; /* 1 seconds */
++#endif
+ 	}
+ 
+ 	return;
+ INSTALL_KEY:
+ 	/* If no sta connect, directly install group rekey, else install key after 2 way completed or 1 seconds */
++#ifdef AP_GTK_CONFIRM
++	if (ap_gtk_schedule(&pAd->ApCfg.MBSSID[apidx], cookie, FALSE))
++		ap_gtk_install(pAd, wdev, cookie);
++#else
+ 	group_key_install(pAd, wdev);
+ 	pSecConfig->Handshake.GTKState = REKEY_ESTABLISHED;
++#endif
+ }
+ 
+ 
+@@ -821,6 +1280,9 @@
+ {
+ 	BOOLEAN Cancelled;
+ #ifndef RT_CFG80211_SUPPORT
++#ifdef AP_GTK_CONFIRM
++	ap_gtk_reset(pAd, wdev, TRUE);
++#endif
+ 	RTMPCancelTimer(&wdev->SecConfig.GroupRekeyTimer, &Cancelled);
+ #endif /* RT_CFG80211_SUPPORT */
+ 	if (wdev->SecConfig.ocv_support)
+@@ -835,6 +1297,9 @@
+ 	BOOLEAN Cancelled;
+ 
+ #ifndef RT_CFG80211_SUPPORT
++#ifdef AP_GTK_CONFIRM
++	ap_gtk_reset(pAd, wdev, TRUE);
++#endif
+ 	RTMPReleaseTimer(&wdev->SecConfig.GroupRekeyTimer, &Cancelled);
+ #endif /* RT_CFG80211_SUPPORT */
+ 	if (wdev->SecConfig.ocv_support)
+@@ -990,6 +1455,9 @@
+ 
+ 	MTWF_PRINT("Security Infomation: AP\n");
+ 	MTWF_PRINT("BSS\tWCID\tAuthMode\tPairwiseCipher\tGroupCipher\tGroupKeyId\tPortSecured");
++#ifdef AP_GTK_CONFIRM
++	MTWF_PRINT("\tGTKInstall\tHostTxIdx\tBmcHold");
++#endif
+ #ifdef DOT11W_PMF_SUPPORT
+ 	MTWF_PRINT("\tPMF");
+ #endif
+@@ -1008,6 +1476,10 @@
+ 					 GetEncryModeStr(GET_GROUP_CIPHER(pSecConfig)),
+ 					 pSecConfig->GroupKeyId,
+ 					 portsecured[tr_entry->PortSecured]);
++#ifdef AP_GTK_CONFIRM
++		MTWF_PRINT("\t%s\t%u\t%u", ap_gtk_state_name(&pAd->ApCfg.MBSSID[idx]),
++			   ap_gtk_tx_idx(pAd, wdev), ap_gtk_tx_blocked(pAd, wdev));
++#endif
+ #ifdef DOT11W_PMF_SUPPORT
+ 		MTWF_PRINT("\t%d", pSecConfig->PmfCfg.UsePMFConnect);
+ #endif
+@@ -1123,6 +1595,7 @@
+ 				 && (IS_ENTRY_CLIENT(pMacEntry))
+ 				 && (pMacEntry->Sst == SST_ASSOC)
+ 				 && (pMacEntry->func_tb_idx == bss_index)
++				 && (pMacEntry->wdev == wdev)
+ 				 && (tr_entry->PortSecured == WPA_802_1X_PORT_SECURED))
+ 			   ) {
+ 				PortSecured = WPA_802_1X_PORT_SECURED;
+--- a/mt_wifi/chip/mcu/cmm_fw_uni_cmd.c
++++ b/mt_wifi/chip/mcu/cmm_fw_uni_cmd.c
+@@ -4755,24 +4755,25 @@
+ #endif /* MLR_SUPPORT */
+ };
+ 
+-UINT32 UniCmdStaRecExtraAllocDynSizeCheck(
++/* Each request owns its offsets, including across a re-sync retry. */
++static INT32 UniCmdStaRecExtraAllocDynSizeCheck(
+ 	struct _RTMP_ADAPTER *pAd,
+-	STA_REC_CFG_T *pStaRecCfg)
++	STA_REC_CFG_T *pStaRecCfg,
++	UINT32 *sizes, UINT32 *total)
+ {
+ 	UINT32 cmd_len = 0;
+-	UINT32 dynsize = 0;
++	INT32 ret;
+ 	UINT32 StaRecTabSize = ARRAY_SIZE(UniCmdStaRecTab);
+ 	UINT32 i = 0;
+ 
+ 	for (i = 0; i < StaRecTabSize; i++) {
+ 		if (pStaRecCfg->u8EnableFeature & UniCmdStaRecTab[i].u8CmdFeature) {
+ 			cmd_len = 0;
+-			UniCmdStaRecTab[i].u4DyncBufSize = 0;
+ 			if (UniCmdStaRecTab[i].u8CmdFeature == STA_REC_INSTALL_KEY_FEATURE) {
+-				chip_fill_key_install_uni_cmd_dynsize_check(
++				ret = chip_fill_key_install_uni_cmd_dynsize_check(
+ 						pAd->hdev_ctrl, &pStaRecCfg->asic_sec_info, &cmd_len);
+-				/* For buffer offset process later. */
+-				UniCmdStaRecTab[i].u4DyncBufSize = cmd_len;
++				if (ret != NDIS_STATUS_SUCCESS)
++					return ret;
+ 			}
+ #ifdef DOT11_EHT_BE
+ 			else if (UniCmdStaRecTab[i].u8CmdFeature == STA_REC_MLD_SETUP_FEATURE) {
+@@ -4790,19 +4791,18 @@
+ 							(mld_entry->link_num <= MLD_LINK_MAX))) {
+ 							cmd_len =
+ 								(sizeof(struct CMD_STAREC_LINK_INFO_T) * mld_entry->link_num);
+-							/* For buffer offset process later. */
+-							UniCmdStaRecTab[i].u4DyncBufSize = cmd_len;
+ 						}
+ 					}
+ 					mt_rcu_read_unlock();
+ 				}
+ 			}
+ #endif /* DOT11_EHT_BE */
+-			dynsize += cmd_len;
++			sizes[i] = cmd_len;
++			*total += cmd_len;
+ 		}
+ 	}
+ 
+-	return dynsize;
++	return NDIS_STATUS_SUCCESS;
+ }
+ 
+ #ifndef WLAN_STATUS_SUCCESS
+@@ -4834,9 +4834,14 @@
+ 	RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
+ 	UINT32 StaRecTabSize = ARRAY_SIZE(UniCmdStaRecTab);
+ 	STA_REC_CFG_T StaRecCfgForDel;
++	BOOLEAN keyed = !!(pStaRecCfg->u8EnableFeature & STA_REC_INSTALL_KEY_FEATURE);
+ 
+ 	/* Clear command result first */
+ 	pStaRecCfg->u4FwCmdStatus = 0;
++
++	/* A missing delete acknowledgement must not authorize a key retry. */
++	if (keyed)
++		pStaRecCfg->u4FwCmdStatus = ~(UINT32)0;
+ 
+ 	/* Copy from original structure */
+ 	os_move_mem(&StaRecCfgForDel, pStaRecCfg, sizeof(StaRecCfgForDel));
+@@ -4894,6 +4899,11 @@
+ 				  UniCmdStaRecTab[i].u8CmdFeature);
+ 	}
+ 
++	if (keyed && !u2TLVNumber) {
++		if (Ret == NDIS_STATUS_SUCCESS)
++			Ret = NDIS_STATUS_FAILURE;
++		goto error;
++	}
+ 	if (u2TLVNumber > 0) {
+ 		pCmdStaRecUpdate->u2TotalElementNum = cpu2le16(u2TLVNumber);
+ 		pCmdStaRecUpdate->ucAppendCmdTLV = TRUE;
+@@ -4979,6 +4989,8 @@
+ 			/* Send out CMD */
+ 			call_fw_cmd_notifieriers(WO_CMD_STA_REC, pAd, msg->net_pkt);
+ 			Ret = AndesSendCmdMsg(pAd, msg);
++			if (keyed && Ret != NDIS_STATUS_SUCCESS)
++				goto error;
+ 
+ 			/* Process next remaining payload */
+ 			u4RemainingPayloadSize -= u4SendBufSize;
+@@ -5017,6 +5029,12 @@
+ 	UINT32 StaRecTabSize = ARRAY_SIZE(UniCmdStaRecTab);
+ 	BOOLEAN	bNeedReSyncDelete = FALSE;
+ 	UINT8 retry = STAREC_RETRY;
++	UINT32 sizes[ARRAY_SIZE(UniCmdStaRecTab)] = {0};
++	BOOLEAN keyed = !!(pStaRecCfg->u8EnableFeature & STA_REC_INSTALL_KEY_FEATURE);
++	BOOLEAN keyBuilt;
++
++	if (keyed)
++		pStaRecCfg->u4FwCmdStatus = ~(UINT32)0;
+ 
+ 	if (UniCmdCheckInitReady(pAd) == FALSE) {
+ 		MTWF_DBG(pAd, DBG_CAT_FW, CATFW_STAREC, DBG_LVL_ERROR,
+@@ -5032,11 +5050,14 @@
+ 		if (pStaRecCfg->u8EnableFeature & UniCmdStaRecTab[i].u8CmdFeature)
+ 			u4CmdNeedMaxBufSize += UniCmdStaRecTab[i].u4StructSize;
+ 	}
+-	u4CmdNeedMaxBufSize += UniCmdStaRecExtraAllocDynSizeCheck(pAd, pStaRecCfg);
++	Ret = UniCmdStaRecExtraAllocDynSizeCheck(pAd, pStaRecCfg, sizes, &u4CmdNeedMaxBufSize);
++	if (Ret != NDIS_STATUS_SUCCESS)
++		goto error;
+ 
+ UniCmdStaRecUpdate_restart:
+-	/* Clear command result first */
+-	pStaRecCfg->u4FwCmdStatus = 0;
++	keyBuilt = FALSE;
++	/* Only a valid final response can report firmware success. */
++	pStaRecCfg->u4FwCmdStatus = keyed ? ~(UINT32)0 : 0;
+ 
+ 	/* Step 2: Allocate tempotary memory space for use later */
+ 	os_alloc_mem(pAd, (UCHAR **)&pTempBuf, u4CmdNeedMaxBufSize);
+@@ -5067,8 +5088,13 @@
+ 		if (pStaRecCfg->u8EnableFeature & UniCmdStaRecTab[i].u8CmdFeature) {
+ 			if (UniCmdStaRecTab[i].pfHandler != NULL) {
+ 				Ret = ((PFN_STAREC_HANDLE)(UniCmdStaRecTab[i].pfHandler))(pAd, pStaRecCfg, &UniCmdStaRecTab[i], pNextHeadBuf);
++				if (UniCmdStaRecTab[i].u8CmdFeature == STA_REC_INSTALL_KEY_FEATURE &&
++				    Ret != NDIS_STATUS_SUCCESS)
++					goto error;
+ 				if (Ret == NDIS_STATUS_SUCCESS) {
+-					pNextHeadBuf += (UniCmdStaRecTab[i].u4StructSize + UniCmdStaRecTab[i].u4DyncBufSize);
++					if (UniCmdStaRecTab[i].u8CmdFeature == STA_REC_INSTALL_KEY_FEATURE)
++						keyBuilt = TRUE;
++					pNextHeadBuf += UniCmdStaRecTab[i].u4StructSize + sizes[i];
+ 					u2TLVNumber += UniCmdStaRecTab[i].u2TLVNumber;
+ 					MTWF_DBG(NULL, DBG_CAT_FW, CATFW_STAREC, DBG_LVL_DEBUG,
+ 						"The hanlder of tag (0x%llx) return success!\n", UniCmdStaRecTab[i].u8CmdFeature);
+@@ -5082,11 +5108,14 @@
+ 			}
+ 		}
+ 	}
++	if (keyed && !keyBuilt) {
++		Ret = NDIS_STATUS_FAILURE;
++		goto error;
++	}
+ 	if (u2TLVNumber > 0) {
+ 		pCmdStaRecUpdate->u2TotalElementNum = cpu2le16(u2TLVNumber);
+ 		pCmdStaRecUpdate->ucAppendCmdTLV = TRUE;
+ 	}
+-
+ 
+ 	/* Step 5: Calculate real buffer size */
+ 	u4RealUseBufSize = (pNextHeadBuf - pTempBuf);
+@@ -5166,6 +5195,8 @@
+ 			/* Send out CMD */
+ 			call_fw_cmd_notifieriers(WO_CMD_STA_REC, pAd, msg->net_pkt);
+ 			Ret = AndesSendCmdMsg(pAd, msg);
++			if (keyed && Ret != NDIS_STATUS_SUCCESS)
++				goto error;
+ 
+ 			/* ReSync Delete Case */
+ 			if ((pStaRecCfg->u4FwCmdStatus == WLAN_STATUS_NOT_ACCEPTED) &&
+@@ -5185,6 +5216,7 @@
+ 		os_free_mem(pTempBuf);
+ 
+ 	if (bNeedReSyncDelete) {
++		pTempBuf = NULL;
+ 		bNeedReSyncDelete = FALSE;
+ 		while (retry) {
+ 			retry--;
+@@ -5197,6 +5229,15 @@
+ 					"retry = %d, Re-Sync delete fw sta rec successfully!\n", retry);
+ 			goto UniCmdStaRecUpdate_restart;
+ 		}
++	}
++
++	if (keyed) {
++		if (Ret == NDIS_STATUS_SUCCESS && pStaRecCfg->u4FwCmdStatus != WLAN_STATUS_SUCCESS)
++			Ret = NDIS_STATUS_FAILURE;
++		if (Ret != NDIS_STATUS_SUCCESS)
++			MTWF_DBG(pAd, DBG_CAT_FW, CATFW_STAREC, DBG_LVL_ERROR,
++				"STAREC key update failed bss=%u wcid=%u ret=%d status=0x%x\n",
++				pStaRecCfg->ucBssIndex, pStaRecCfg->u2WlanIdx, Ret, pStaRecCfg->u4FwCmdStatus);
+ 	}
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATFW_STAREC, DBG_LVL_DEBUG,
+--- a/mt_wifi/chip/mcu/cmm_fw_uni_event.c
++++ b/mt_wifi/chip/mcu/cmm_fw_uni_event.c
+@@ -74,6 +74,15 @@
+ {
+ 	struct UNI_EVENT_CMD_RESULT_T *UniCmdResult = (struct UNI_EVENT_CMD_RESULT_T *)payload;
+ 	STA_REC_CFG_T *StaRecCfg = (STA_REC_CFG_T *)msg->attr.rsp.wb_buf_in_calbk;
++
++	if (!payload || payload_len < sizeof(*UniCmdResult) ||
++	    le2cpu16(UniCmdResult->u2CID) != msg->attr.type) {
++		if (StaRecCfg)
++			StaRecCfg->u4FwCmdStatus = ~(UINT32)0;
++		MTWF_DBG(NULL, DBG_CAT_FW, CATFW_STAREC, DBG_LVL_ERROR,
++			"Invalid STAREC response len=%u\n", payload_len);
++		return;
++	}
+ 
+ 	UniCmdResult->u2CID = le2cpu16(UniCmdResult->u2CID);
+ 	UniCmdResult->u4Status = le2cpu32(UniCmdResult->u4Status);
+--- a/mt_wifi/common/security/cmm_wpa.c
++++ b/mt_wifi/common/security/cmm_wpa.c
+@@ -5867,6 +5867,14 @@
+ 		return;
+ 	}
+ 
++#ifdef AP_GTK_CONFIRM
++	/* A retry for a failed proposal must not distribute the restored host key. */
++	if (ap_gtk_rejected(pAd, pEntry->wdev)) {
++		pSecConfig->Handshake.GTKState = REKEY_FAILURE;
++		return;
++	}
++#endif
++
+ 	/* Allocate memory for output*/
+ 	os_alloc_mem(NULL, (PUCHAR *)&mpool, TX_EAPOL_BUFFER);
+ 
+@@ -7343,7 +7351,11 @@
+ 		RTMPSendWirelessEvent(pAd, IW_SET_KEY_DONE_WPA1_EVENT_FLAG, pEntry->Addr, pEntry->wdev->wdev_idx, 0);
+ 	}
+ 
++#ifdef AP_GTK_CONFIRM
++	MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_WARN, "AP peer group handshake complete - AKMMap=%s, PairwiseCipher=%s, GroupCipher=%s from "MACSTR"\n\n",
++#else
+ 	MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_WARN, "AP SETKEYS DONE - AKMMap=%s, PairwiseCipher=%s, GroupCipher=%s from "MACSTR"\n\n",
++#endif
+ 			 GetAuthModeStr(pSecConfig->AKMMap),
+ 			 GetEncryModeStr(pSecConfig->PairwiseCipher),
+ 			 GetEncryModeStr(pSecConfig->GroupCipher),
+@@ -7884,9 +7896,7 @@
+ }
+ #endif /* RT_CFG80211_SUPPORT */
+ 
+-VOID group_key_install(
+-	IN struct _RTMP_ADAPTER *ad,
+-	IN struct wifi_dev *wdev)
++static VOID group_key_submit(struct _RTMP_ADAPTER *ad, struct wifi_dev *wdev, UINT64 cookie)
+ {
+ 	ASIC_SEC_INFO Info = {0};
+ 	USHORT Wcid;
+@@ -7938,7 +7948,30 @@
+ 	}
+ #endif
+ 
++#ifdef AP_GTK_CONFIRM
++	if (cookie) {
++		struct ap_gtk_work job = {0};
++
++		WPAInstallKey(ad, &Info, TRUE, FALSE);
++		job.key = Info;
++		job.cookie = cookie;
++		ap_gtk_enqueue(ad, &job);
++		return;
++	}
++#endif
+ 	WPAInstallKey(ad, &Info, TRUE, TRUE);
++}
++
++#ifdef AP_GTK_CONFIRM
++VOID ap_gtk_install(RTMP_ADAPTER *ad, struct wifi_dev *wdev, UINT64 cookie)
++{
++	group_key_submit(ad, wdev, cookie);
++}
++#endif
++
++VOID group_key_install(struct _RTMP_ADAPTER *ad, struct wifi_dev *wdev)
++{
++	group_key_submit(ad, wdev, 0);
+ }
+ 
+ 
+--- a/mt_wifi/common/wifi_sys_info.c
++++ b/mt_wifi/common/wifi_sys_info.c
+@@ -1550,6 +1550,17 @@
+ 			if (wdev->wdev_type == WDEV_TYPE_AP) {
+ #ifndef RT_CFG80211_SUPPORT
+ 				ap_set_key_for_sta_rec(ad, wdev, sta_rec);
++#ifdef AP_GTK_CONFIRM
++				if ((sta_rec->EnableFeature & STA_REC_INSTALL_KEY_FEATURE) &&
++				    !IS_CIPHER_WEP(wdev->SecConfig.GroupCipher)) {
++					wsys->gtk_cookie = ap_gtk_begin(ad, wdev, TRUE);
++					if (!wsys->gtk_cookie) {
++						wifi_sys_op_unlock(wdev);
++						os_free_mem(wsys);
++						return FALSE;
++					}
++				}
++#endif
+ #endif
+ 				/* register device to bss manager */
+ 				bss_mngr_dev_reg(wdev);
+--- a/mt_wifi/hw_ctrl/cmm_asic.c
++++ b/mt_wifi/hw_ctrl/cmm_asic.c
+@@ -1157,7 +1157,7 @@
+ 		AsicNotSupportFunc(pAd, __func__);
+ }
+ 
+-VOID AsicAddRemoveKeyTab(
++INT32 AsicAddRemoveKeyTab(
+ 	IN PRTMP_ADAPTER pAd,
+ 	IN ASIC_SEC_INFO *pInfo)
+ {
+@@ -1167,6 +1167,7 @@
+ 		return arch_ops->archAddRemoveKeyTab(pAd, pInfo);
+ 
+ 	AsicNotSupportFunc(pAd, __func__);
++	return NDIS_STATUS_FAILURE;
+ }
+ 
+ 
+@@ -1764,6 +1765,10 @@
+ 	}
+ 
+ 	AsicNotSupportFunc(pAd, __func__);
++#ifdef AP_GTK_CONFIRM
++	if (sta_rec_ctrl->EnableFeature & STA_REC_INSTALL_KEY_FEATURE)
++		return NDIS_STATUS_FAILURE;
++#endif
+ 	return FALSE;
+ }
+ 
+--- a/mt_wifi/hw_ctrl/cmm_asic_mt_fw.c
++++ b/mt_wifi/hw_ctrl/cmm_asic_mt_fw.c
+@@ -768,7 +768,7 @@
+ 	return Status;
+ }
+ 
+-VOID MtAsicAddRemoveKeyTabByFw(
++INT32 MtAsicAddRemoveKeyTabByFw(
+ 	IN struct _RTMP_ADAPTER *pAd,
+ 	IN struct _ASIC_SEC_INFO *pInfo)
+ {
+@@ -803,8 +803,7 @@
+ 			StaRecCfg.MuarIdx = 0;
+ 			StaRecCfg.u8EnableFeature = STA_REC_INSTALL_KEY_FEATURE;
+ 			memcpy(&(StaRecCfg.asic_sec_info), pInfo, sizeof(ASIC_SEC_INFO));
+-			UniCmdStaRecUpdate(pAd, &StaRecCfg);
+-			return;
++			return UniCmdStaRecUpdate(pAd, &StaRecCfg);
+ 		}
+ #endif /* WIFI_UNIFIED_COMMAND */
+ 
+@@ -816,13 +815,18 @@
+ 					"key install cmd failed free security key\n");
+ 				os_free_mem(wtbl_security_key);
+ 			}
+-			return;
++			return ret;
+ 		}
+ 
+-		CmdExtWtblUpdate(pAd, pInfo->Wcid, SET_WTBL, (PUCHAR)wtbl_security_key, cmd_len);
++		ret = CmdExtWtblUpdate(pAd, pInfo->Wcid, SET_WTBL, (PUCHAR)wtbl_security_key, cmd_len);
+ 
+ 		os_free_mem(wtbl_security_key);
+-	}
++		return ret;
++	}
++#ifdef SW_CONNECT_SUPPORT
++	/* A dummy WCID deliberately has no hardware key. */
++	return NDIS_STATUS_SUCCESS;
++#endif
+ }
+ 
+ 
+--- a/mt_wifi/hw_ctrl/hw_ctrl.c
++++ b/mt_wifi/hw_ctrl/hw_ctrl.c
+@@ -638,9 +638,21 @@
+ {
+ 	ASIC_SEC_INFO *pInfo;
+ 
++#ifdef AP_GTK_CONFIRM
++	if (CMDQelmt->bufferlength == sizeof(struct ap_gtk_work)) {
++		struct ap_gtk_work *job = CMDQelmt->buffer;
++		INT32 ret;
++
++		if (!ap_gtk_dispatch(pAd, &job->key, job->cookie))
++			return NDIS_STATUS_FAILURE;
++		ret = AsicAddRemoveKeyTab(pAd, &job->key);
++		if (!ap_gtk_finish(pAd, &job->key, job->cookie, ret))
++			return NDIS_STATUS_FAILURE;
++		return ret;
++	}
++#endif
+ 	pInfo = (PASIC_SEC_INFO) CMDQelmt->buffer;
+-	AsicAddRemoveKeyTab(pAd, pInfo);
+-	return NDIS_STATUS_SUCCESS;
++	return AsicAddRemoveKeyTab(pAd, pInfo);
+ }
+ 
+ #ifdef MT_MAC
+@@ -1875,6 +1887,27 @@
+ /*
+ *
+ */
++#ifdef AP_GTK_CONFIRM
++VOID ap_gtk_drop(RTMP_ADAPTER *ad, HwCmdQElmt *cmd)
++{
++	if (!ad || !cmd->buffer)
++		return;
++	if (cmd->type == HWCMD_TYPE_SECURITY && cmd->command == HWCMD_ID_ADDREMOVE_ASIC_KEY &&
++	    cmd->bufferlength == sizeof(struct ap_gtk_work)) {
++		struct ap_gtk_work *job = cmd->buffer;
++
++		ap_gtk_finish(ad, &job->key, job->cookie, NDIS_STATUS_FAILURE);
++	} else if (cmd->type == HWCMD_TYPE_WIFISYS && cmd->command == HWCMD_ID_WIFISYS_LINKUP &&
++		   cmd->bufferlength == sizeof(struct WIFI_SYS_CTRL)) {
++		struct WIFI_SYS_CTRL *wsys = cmd->buffer;
++
++		if (wsys->gtk_cookie)
++			ap_gtk_finish(ad, &wsys->StaRecCtrl.asic_sec_info,
++				      wsys->gtk_cookie, NDIS_STATUS_FAILURE);
++	}
++}
++#endif
++
+ static NTSTATUS HwCtrlWifiSysLinkUp(RTMP_ADAPTER *pAd, HwCmdQElmt *CMDQelmt)
+ {
+ 	struct WIFI_SYS_CTRL *wsys = (struct WIFI_SYS_CTRL *)CMDQelmt->buffer;
+@@ -1882,6 +1915,13 @@
+ 	if (pAd->HwCtrl.hwctrl_ops.wifi_sys_link_up)
+ 		return pAd->HwCtrl.hwctrl_ops.wifi_sys_link_up(wsys);
+ 	else {
++#ifdef AP_GTK_CONFIRM
++		if (wsys->gtk_cookie) {
++			ap_gtk_drop(pAd, CMDQelmt);
++			wifi_sys_op_unlock(wsys->wdev);
++			return NDIS_STATUS_FAILURE;
++		}
++#endif
+ 		AsicNotSupportFunc(pAd, __func__);
+ 		return FALSE;
+ 	}
+--- a/mt_wifi/hw_ctrl/hw_ctrl_basic.c
++++ b/mt_wifi/hw_ctrl/hw_ctrl_basic.c
+@@ -159,8 +159,17 @@
+ 		if (pAd == NULL)
+ 			goto free_cmd;
+ 
++#ifdef AP_GTK_CONFIRM
++		if (!Handler)
++			ap_gtk_drop(pAd, cmdqelmt);
++#endif
+ 		if (Handler) {
+ 			ntStatus = Handler(pAd, cmdqelmt);
++			if (ntStatus != NDIS_STATUS_SUCCESS &&
++			    cmdqelmt->type == HWCMD_TYPE_SECURITY &&
++			    cmdqelmt->command == HWCMD_ID_ADDREMOVE_ASIC_KEY)
++				MTWF_DBG(pAd, DBG_CAT_HW, CATHW_CMD_CTRL, DBG_LVL_ERROR,
++					"Key worker failed ret=%d\n", ntStatus);
+ 
+ 			if (cmdqelmt->CallbackFun)
+ 				cmdqelmt->CallbackFun(pAd, cmdqelmt->CallbackArgs);
+@@ -235,6 +244,9 @@
+ 		HwCtrlDequeueCmd(&pHwCtrl->HwCtrlQ, &pCmdQElmt);
+ 
+ 		if (pCmdQElmt) {
++#ifdef AP_GTK_CONFIRM
++			ap_gtk_drop((RTMP_ADAPTER *)pCmdQElmt->pAd, pCmdQElmt);
++#endif
+ #ifdef DBG_STARVATION
+ 			starv_dbg_put(&pCmdQElmt->starv);
+ #endif /*DBG_STARVATION*/
+--- a/mt_wifi/hw_ctrl/hw_ctrl_cmd.c
++++ b/mt_wifi/hw_ctrl/hw_ctrl_cmd.c
+@@ -497,9 +497,28 @@
+ 	UpdateBeaconHandler(pAd, get_default_wdev(pAd), BCN_REASON(BCN_UPDATE_PRETBTT));
+ }
+ 
++#ifdef AP_GTK_CONFIRM
++VOID ap_gtk_enqueue(RTMP_ADAPTER *ad, struct ap_gtk_work *job)
++{
++	INT32 ret;
++
++	if (!ap_gtk_check(ad, &job->key, job->cookie))
++		return;
++	ret = HW_CTRL_BASIC_ENQ(ad, HWCMD_TYPE_SECURITY, HWCMD_ID_ADDREMOVE_ASIC_KEY,
++				sizeof(*job), job);
++	if (ret != NDIS_STATUS_SUCCESS)
++		ap_gtk_finish(ad, &job->key, job->cookie, ret);
++}
++#endif
++
+ VOID HW_ADDREMOVE_KEYTABLE(struct _RTMP_ADAPTER *pAd, struct _ASIC_SEC_INFO *pInfo)
+ {
+-	HW_CTRL_BASIC_ENQ(pAd, HWCMD_TYPE_SECURITY, HWCMD_ID_ADDREMOVE_ASIC_KEY, sizeof(ASIC_SEC_INFO), pInfo);
++	INT32 ret = HW_CTRL_BASIC_ENQ(pAd, HWCMD_TYPE_SECURITY,
++		HWCMD_ID_ADDREMOVE_ASIC_KEY, sizeof(ASIC_SEC_INFO), pInfo);
++
++	if (ret != NDIS_STATUS_SUCCESS)
++		MTWF_DBG(pAd, DBG_CAT_HW, CATHW_CMD_CTRL, DBG_LVL_ERROR,
++			"Key enqueue failed wcid=%u ret=%d\n", pInfo->Wcid, ret);
+ }
+ 
+ VOID HW_SET_DEL_ASIC_WCID(PRTMP_ADAPTER pAd, ULONG Wcid)
+@@ -1212,6 +1231,10 @@
+ 		MTWF_DBG(NULL, DBG_CAT_INTF, CATINTF_UP, DBG_LVL_INFO,
+ 			"do not equeue wifi sys layer API to dispatch context!\n");
+ 		dump_stack();
++#ifdef AP_GTK_CONFIRM
++		if (id == HWCMD_ID_WIFISYS_LINKUP && wsys->gtk_cookie)
++			return NDIS_STATUS_FAILURE;
++#endif
+ 		return ret;
+ 	}
+ 
+@@ -1268,7 +1291,15 @@
+ 	RTMP_ADAPTER *pAd,
+ 	struct WIFI_SYS_CTRL *wsys)
+ {
++#ifdef AP_GTK_CONFIRM
++	UINT32 ret = wifi_sys_queue_work(pAd, HWCMD_ID_WIFISYS_LINKUP, wsys);
++
++	if (wsys->gtk_cookie && ret != NDIS_STATUS_SUCCESS)
++		ap_gtk_finish(pAd, &wsys->StaRecCtrl.asic_sec_info, wsys->gtk_cookie, ret);
++	return ret;
++#else
+ 	return wifi_sys_queue_work(pAd, HWCMD_ID_WIFISYS_LINKUP, wsys);
++#endif
+ }
+ 
+ 
+--- a/mt_wifi/hw_ctrl/hw_ctrl_ops_v2.c
++++ b/mt_wifi/hw_ctrl/hw_ctrl_ops_v2.c
+@@ -72,35 +72,87 @@
+ 	struct _RTMP_CHIP_CAP *cap = hc_get_chip_cap(ad->hdev_ctrl);
+ 	UINT64 oriEnableFeature;
+ 	UINT16 oriWlanIdx;
++	INT32 rc = NDIS_STATUS_SUCCESS;
++	INT32 second;
+ #ifdef CONFIG_6G_SUPPORT
+ 	UCHAR iob_mode;
+ #endif /* CONFIG_6G_SUPPORT */
++#ifdef AP_GTK_CONFIRM
++	if (wsys->gtk_cookie &&
++	    (!bss->u8BssInfoFeature || !(sta_rec->EnableFeature & STA_REC_INSTALL_KEY_FEATURE) ||
++	     !ap_gtk_current(ad, wdev, wsys->gtk_cookie) ||
++	     sta_rec->asic_sec_info.BssIndex != wdev->func_idx ||
++	     sta_rec->asic_sec_info.Wcid != sta_rec->WlanIdx ||
++	     sta_rec->WlanIdx != bss->bmc_wlan_idx)) {
++		ap_gtk_finish(ad, &sta_rec->asic_sec_info, wsys->gtk_cookie, NDIS_STATUS_FAILURE);
++		wifi_sys_op_unlock(wdev);
++		return NDIS_STATUS_FAILURE;
++	}
++#endif
++
+ 
+ 	MTWF_DBG(ad, DBG_CAT_HW, CATHW_HDEV_CTRL, DBG_LVL_INFO,
+ 		"wdev_idx=%d\n", wsys->wdev->wdev_idx);
+ 	if (bss->u8BssInfoFeature) {
+-		AsicBssInfoUpdate(ad, &wsys->BssInfoCtrl);
++		rc = AsicBssInfoUpdate(ad, &wsys->BssInfoCtrl);
++#ifdef AP_GTK_CONFIRM
++		if (wsys->gtk_cookie) {
++			/* Stage ACTIVE for WCID validation and normal teardown.
++			 * Do not publish READY or notify LINKUP before the key result.
++			 */
++			os_move_mem(&wdev->bss_info_argument, bss,
++				    offsetof(BSS_INFO_ARGUMENT_T, list));
++			if (rc != NDIS_STATUS_SUCCESS) {
++				ap_gtk_finish(ad, &sta_rec->asic_sec_info, wsys->gtk_cookie, rc);
++				wifi_sys_op_unlock(wdev);
++				return rc;
++			}
++		}
++#endif
+ 		hwifi_set_edca(wdev);
+-		/*update bssinfo tp wdev*/
+-		wifi_sys_update_bssinfo(ad, wdev, bss);
+-	}
+-
++#ifdef AP_GTK_CONFIRM
++		if (!wsys->gtk_cookie)
++#endif
++			wifi_sys_update_bssinfo(ad, wdev, bss);
++	}
++
++#ifdef AP_GTK_CONFIRM
++	/* Only now does the live BSS contain the newly allocated broadcast WCID. */
++	if (wsys->gtk_cookie && !ap_gtk_check(ad, &sta_rec->asic_sec_info, wsys->gtk_cookie)) {
++		wifi_sys_op_unlock(wdev);
++		return NDIS_STATUS_FAILURE;
++	}
++#endif
+ 	if (sta_rec->EnableFeature) {
+ 		if (sta_rec->EnableFeature & STA_REC_BASIC_STA_RECORD_BMC_FEATURE) {
+ 			oriEnableFeature = sta_rec->EnableFeature;
+ 			oriWlanIdx = sta_rec->WlanIdx;
+ 
+ 			sta_rec->EnableFeature &= ~STA_REC_BASIC_STA_RECORD_BMC_FEATURE;
+-			AsicStaRecUpdate(ad, sta_rec);
++			rc = AsicStaRecUpdate(ad, sta_rec);
+ 
+ 			sta_rec->EnableFeature = oriEnableFeature & ~STA_REC_BASIC_STA_RECORD_FEATURE;
+ 			sta_rec->WlanIdx = sta_rec->WlanIdx2;
+-			AsicStaRecUpdate(ad, sta_rec);
++			second = AsicStaRecUpdate(ad, sta_rec);
++			if (rc == NDIS_STATUS_SUCCESS)
++				rc = second;
+ 
+ 			sta_rec->EnableFeature = oriEnableFeature;
+ 			sta_rec->WlanIdx = oriWlanIdx;
+ 		} else
+-			AsicStaRecUpdate(ad, sta_rec);
++			rc = AsicStaRecUpdate(ad, sta_rec);
++
++#ifdef AP_GTK_CONFIRM
++		if (wsys->gtk_cookie) {
++			if (!ap_gtk_finish(ad, &sta_rec->asic_sec_info, wsys->gtk_cookie, rc))
++				rc = NDIS_STATUS_FAILURE;
++			if (rc != NDIS_STATUS_SUCCESS) {
++				wifi_sys_op_unlock(wdev);
++				return rc;
++			}
++			wifi_sys_update_bssinfo(ad, wdev, bss);
++		}
++#endif
+ 
+ #ifdef CONFIG_6G_SUPPORT
+ 		if (wdev && WMODE_CAP_6G(wdev->PhyMode)) {
+--- a/mt_wifi/include/common/security/wpa_cmm.h
++++ b/mt_wifi/include/common/security/wpa_cmm.h
+@@ -112,6 +112,7 @@
+ 	REKEY_NEGOTIATING,
+ 	REKEY_ESTABLISHED,
+ 	REKEY_FAILURE,
++	REKEY_INSTALL_PENDING,
+ } GTK_STATE;
+ 
+ /*  for-wpa  value domain of pMacEntry->WpaState  802.1i D3   p.114 */
+--- a/mt_wifi/include/common/wifi_sys_info.h
++++ b/mt_wifi/include/common/wifi_sys_info.h
+@@ -241,6 +241,9 @@
+ 	BSS_INFO_ARGUMENT_T BssInfoCtrl;
+ 	VOID *priv;
+ 	BOOLEAN skip_set_txop;
++#ifdef AP_GTK_CONFIRM
++	UINT64 gtk_cookie;
++#endif
+ };
+ 
+ typedef struct _WIFI_INFO_CLASS {
+--- a/mt_wifi/include/hw_ctrl.h
++++ b/mt_wifi/include/hw_ctrl.h
+@@ -27,6 +27,12 @@
+ 
+ #ifndef __HW_CTRL_H__
+ #define __HW_CTRL_H__
++#if defined(MT7992) && defined(CONFIG_AP_SUPPORT) && defined(WIFI_UNIFIED_COMMAND) && \
++	!defined(RT_CFG80211_SUPPORT) && !defined(CONFIG_VLAN_GTK_SUPPORT) && !defined(SW_CONNECT_SUPPORT)
++#define AP_GTK_CONFIRM
++#endif
++
++
+ #include "rtmp_type.h"
+ #include "rtmp_os.h"
+ #include "security/wpa_cmm.h"
+@@ -656,6 +662,25 @@
+ 
+ /*Security*/
+ VOID HW_ADDREMOVE_KEYTABLE(struct _RTMP_ADAPTER *pAd, struct _ASIC_SEC_INFO *pInfo);
++#ifdef AP_GTK_CONFIRM
++/* Only host queue storage. The firmware key structure and TLV stay unchanged. */
++struct ap_gtk_work {
++	ASIC_SEC_INFO key;
++	UINT64 cookie;
++};
++BOOLEAN ap_gtk_rejected(struct _RTMP_ADAPTER *ad, struct wifi_dev *wdev);
++BOOLEAN ap_gtk_dispatch(struct _RTMP_ADAPTER *ad, ASIC_SEC_INFO *key, UINT64 cookie);
++BOOLEAN ap_gtk_tx_blocked(struct _RTMP_ADAPTER *ad, struct wifi_dev *wdev);
++UCHAR ap_gtk_tx_idx(struct _RTMP_ADAPTER *ad, struct wifi_dev *wdev);
++BOOLEAN ap_gtk_boot_blocked(struct _RTMP_ADAPTER *ad, struct wifi_dev *wdev);
++UINT64 ap_gtk_begin(struct _RTMP_ADAPTER *ad, struct wifi_dev *wdev, BOOLEAN initial);
++BOOLEAN ap_gtk_current(struct _RTMP_ADAPTER *ad, struct wifi_dev *wdev, UINT64 cookie);
++BOOLEAN ap_gtk_check(struct _RTMP_ADAPTER *ad, ASIC_SEC_INFO *key, UINT64 cookie);
++BOOLEAN ap_gtk_finish(struct _RTMP_ADAPTER *ad, ASIC_SEC_INFO *key, UINT64 cookie, INT32 result);
++VOID ap_gtk_enqueue(struct _RTMP_ADAPTER *ad, struct ap_gtk_work *job);
++VOID ap_gtk_install(struct _RTMP_ADAPTER *ad, struct wifi_dev *wdev, UINT64 cookie);
++VOID ap_gtk_drop(struct _RTMP_ADAPTER *ad, HwCmdQElmt *cmd);
++#endif
+ 
+ #if defined(RTMP_PCI_SUPPORT) || defined(RTMP_RBUS_SUPPORT)
+ 
+--- a/mt_wifi/include/hw_ctrl/cmm_asic.h
++++ b/mt_wifi/include/hw_ctrl/cmm_asic.h
+@@ -209,7 +209,7 @@
+ VOID AsicUpdateBASession(struct _RTMP_ADAPTER *pAd, UINT16 wcid, UCHAR tid, UINT16 sn, UINT16 basize, BOOLEAN isAdd, INT ses_type, UCHAR amsdu);
+ 
+ #ifdef MT_MAC
+-VOID AsicAddRemoveKeyTab(struct _RTMP_ADAPTER *pAd, struct _ASIC_SEC_INFO *pInfo);
++INT32 AsicAddRemoveKeyTab(struct _RTMP_ADAPTER *pAd, struct _ASIC_SEC_INFO *pInfo);
+ #endif
+ 
+ #ifdef CONFIG_AP_SUPPORT
+@@ -511,7 +511,7 @@
+ 	VOID (*archSetWcid4Addr_HdrTrans)(struct _RTMP_ADAPTER *pAd, UINT16 wcid_idx, UCHAR IsEnable, UCHAR IsApcliEntry);
+ #endif
+ 	INT32 (*archSetWcidPsm)(struct _RTMP_ADAPTER *pAd, UINT16 wcid_idx, UCHAR value);
+-	VOID (*archAddRemoveKeyTab)(struct _RTMP_ADAPTER *pAd, struct _ASIC_SEC_INFO *pInfo);
++	INT32 (*archAddRemoveKeyTab)(struct _RTMP_ADAPTER *pAd, struct _ASIC_SEC_INFO *pInfo);
+ 	BOOLEAN (*archUpdateBeacon)(struct _RTMP_ADAPTER *pAd, VOID *wdev_void, BOOLEAN BcnSntReq, UCHAR UpdateReason);
+ 	VOID (*archTxCapAndRateTableUpdate)(
+ 		RTMP_ADAPTER *pAd,
+--- a/mt_wifi/include/hw_ctrl/cmm_asic_mt_fw.h
++++ b/mt_wifi/include/hw_ctrl/cmm_asic_mt_fw.h
+@@ -104,7 +104,7 @@
+ 	IN struct _RTMP_ADAPTER *pAd,
+ 	IN MT_BA_CTRL_T BaCtrl);
+ 
+-VOID MtAsicAddRemoveKeyTabByFw(
++INT32 MtAsicAddRemoveKeyTabByFw(
+ 	IN struct _RTMP_ADAPTER *pAd,
+ 	IN struct _ASIC_SEC_INFO *pInfo);
+ 
+--- a/mt_wifi/include/rtmp.h
++++ b/mt_wifi/include/rtmp.h
+@@ -2906,8 +2906,28 @@
+ };
+ #endif
+ 
++#ifdef AP_GTK_CONFIRM
++/* Only a host checkpoint. Do not reinstall this material or rewind packet counters. */
++struct ap_gtk_checkpoint {
++	UCHAR gtk[LEN_MAX_GTK];
++	UCHAR nonce[LEN_KEY_DESC_NONCE];
++	UCHAR id, igtk_id, bigtk_id;
++	BOOLEAN published, peers, dispatched;
++};
++#endif
++
+ typedef struct _BSS_STRUCT {
+ 	struct wifi_dev wdev;
++#ifdef AP_GTK_CONFIRM
++	UINT64 gtk_cookie;
++	BOOLEAN gtk_stopped;
++	BOOLEAN gtk_boot_required;
++	BOOLEAN gtk_tx_hold;
++	UINT64 gtk_retry_owner;
++	UCHAR gtk_retry_wait;
++	BOOLEAN gtk_retry_used;
++	struct ap_gtk_checkpoint gtk_prev;
++#endif
+ 
+ 	INT mbss_idx;
+ #ifdef CONVERTER_MODE_SWITCH_SUPPORT

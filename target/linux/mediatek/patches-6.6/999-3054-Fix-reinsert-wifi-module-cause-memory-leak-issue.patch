@@ -1,0 +1,58 @@
+--- a/drivers/net/ethernet/mediatek/mtk_wed.c
++++ b/drivers/net/ethernet/mediatek/mtk_wed.c
+@@ -939,10 +939,12 @@
+ 	int i;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(dev->rx_ring); i++)
+-		mtk_wed_free_ring(dev, &dev->rx_ring[i]);
++		if (dev->tx_ring[i].flags & MTK_WED_RING_CONFIGURED)
++			mtk_wed_free_ring(dev, &dev->rx_ring[i]);
+ 
+ 	for (i = 0; i < ARRAY_SIZE(dev->tx_wdma); i++)
+-		mtk_wed_free_ring(dev, &dev->tx_wdma[i]);
++		if (dev->tx_wdma[i].flags & MTK_WED_RING_CONFIGURED)
++			mtk_wed_free_ring(dev, &dev->tx_wdma[i]);
+ 
+ 	mtk_wed_free_rx_buffer(dev);
+ 	mtk_wed_free_ring(dev, &dev->rro.ring);
+@@ -954,9 +956,12 @@
+ 	int i;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(dev->tx_ring); i++)
+-		mtk_wed_free_ring(dev, &dev->tx_ring[i]);
++		if ((dev->tx_ring[i].flags & MTK_WED_RING_CONFIGURED))
++			mtk_wed_free_ring(dev, &dev->tx_ring[i]);
++
+ 	for (i = 0; i < ARRAY_SIZE(dev->rx_wdma); i++)
+-		mtk_wed_free_ring(dev, &dev->rx_wdma[i]);
++		if ((dev->rx_wdma[i].flags & MTK_WED_RING_CONFIGURED))
++			mtk_wed_free_ring(dev, &dev->rx_wdma[i]);
+ }
+ 
+ static void
+@@ -1925,6 +1930,8 @@
+ 					 dev->hw->soc->wdma_desc_size, true))
+ 		return -ENOMEM;
+ 
++	wdma->flags |= MTK_WED_RING_CONFIGURED;
++
+ 	wdma_w32(dev, MTK_WDMA_RING_RX(idx) + MTK_WED_RING_OFS_BASE,
+ 		 wdma->desc_phys);
+ 	wdma_w32(dev, MTK_WDMA_RING_RX(idx) + MTK_WED_RING_OFS_COUNT,
+@@ -1970,6 +1977,8 @@
+ 			desc++;
+ 		}
+ 	}
++
++	wdma->flags |= MTK_WED_RING_CONFIGURED;
+ 
+ 	wdma_w32(dev, MTK_WDMA_RING_TX(idx) + MTK_WED_RING_OFS_BASE,
+ 		 wdma->desc_phys);
+@@ -2553,6 +2562,7 @@
+ 
+ 	ring->reg_base = MTK_WED_RING_TX(idx);
+ 	ring->wpdma = regs;
++	ring->flags |= MTK_WED_RING_CONFIGURED;
+ 
+ 	if (mtk_wed_is_v3_or_greater(dev->hw) && idx == 1) {
+ 		/* reset prefetch index */
